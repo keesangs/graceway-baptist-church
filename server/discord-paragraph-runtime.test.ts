@@ -1,3 +1,4 @@
+vi.mock("./discordChannelPreferences", () => ({ readChannelPreferences: vi.fn().mockResolvedValue(null), saveChannelPreferences: vi.fn().mockResolvedValue(undefined) }));
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const test = vi.hoisted(() => ({ spoken: [] as string[], failAt: -1, hold: null as null | Promise<void>, releases: null as null | (() => void) }));
 vi.mock("discord.js", async () => {

@@ -1,4 +1,7 @@
 import { randomUUID } from "node:crypto";
+import { TRPCError } from "@trpc/server";
+import { discordChannelInputSchema, savedDiscordChannelSchema } from "../shared/discordChannelControls";
+import { readChannelPreferences, saveChannelPreferences } from "./discordChannelPreferences";
 import { prepareTranscriptFeed } from "../shared/discordTranscriptFeed";
 import { once } from "node:events";
 import { createBufferedOpusResource, encodeDiscordOpus, type PlaybackDiagnostics } from "./discordAudio";
@@ -45,6 +48,8 @@ type BotStatus = {
   textChannelId: string;
   voiceChannelId: string;
   allowedUserId: string;
+  channelPreferencesError: string | null;
+  channelSettingsEditable: boolean;
   queueDepth: number;
   currentText: string | null;
   lastError: string | null;
@@ -99,6 +104,56 @@ let voiceSnapshot = summarizeVoiceConnection(undefined);
 const voiceTransitions: Array<{ at: number; voiceState: string; networkPhase: string }> = [];
 const queue: HistoryItem[] = [];
 const history: HistoryItem[] = [];
+let channelPreferencesError: string | null = null;
+let channelPreferencesInitialized = false;
+let channelPreferencesPromise: Promise<void> | undefined;
+let channelSaving = false;
+
+function canEditChannelSettings() {
+  return ["stopped", "disabled"].includes(runtimeState) && !started && !connection && !startupPromise
+    && !processing && !queue.length && !recoveryTimer && !startupRetryTimer && !channelSaving;
+}
+
+export async function initializeDiscordChannelPreferences() {
+  if (channelPreferencesInitialized || channelSaving) return;
+  if (channelPreferencesPromise) return channelPreferencesPromise;
+  channelPreferencesPromise = (async () => {
+    try {
+      const saved = await readChannelPreferences();
+      if (saved !== null) {
+        const channels = savedDiscordChannelSchema.parse(saved);
+        if (channels.guildId !== config.guildId) throw new Error("Saved channel server differs from configured server");
+        config.voiceChannelId = channels.voiceChannelId;
+        config.textChannelId = channels.textChannelId;
+      }
+      channelPreferencesError = null;
+      channelPreferencesInitialized = true;
+    } catch {
+      // Fail closed: never silently connect to an obsolete/default channel.
+      channelPreferencesError = "저장된 채널 설정을 읽지 못했습니다. DB 연결·migration 또는 서버 ID를 확인하고, 봇을 중지한 뒤 채널 ID를 다시 저장해 주세요. 연결은 자동으로 시작되지 않습니다.";
+    }
+  })();
+  try { await channelPreferencesPromise; } finally { channelPreferencesPromise = undefined; }
+}
+
+export async function configureDiscordChannels(input: { voiceChannelId: string; textChannelId: string }) {
+  const channels = discordChannelInputSchema.parse(input);
+  if (!canEditChannelSettings()) throw new TRPCError({ code: "CONFLICT", message: "채널 변경 전 Stop bot을 눌러 봇과 송출을 완전히 중지해 주세요. 연결·저장 작업 중에는 변경할 수 없습니다." });
+  channelSaving = true;
+  try {
+    if (channelPreferencesPromise) await channelPreferencesPromise;
+    await saveChannelPreferences({ guildId: config.guildId, ...channels });
+    Object.assign(config, channels);
+    channelPreferencesInitialized = true;
+    channelPreferencesError = null;
+  } catch {
+    throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "채널 설정을 저장하지 못했습니다. 기존 설정은 변경하지 않았습니다. DB 연결을 확인한 뒤 다시 저장해 주세요." });
+  } finally {
+    channelSaving = false;
+  }
+  return getDiscordBotStatus();
+}
+
 
 export type ParagraphBatch = { id: string; transcriptId: number; paragraphIndex: number; status: "queued" | "playing" | "completed" | "failed" | "cancelled"; sentenceCount: number; completedCount: number; error: string | null };
 const paragraphBatches = new Map<string, { value: ParagraphBatch; onUpdate: (batch: ParagraphBatch) => void }>();
@@ -401,6 +456,15 @@ function installListeners() {
 }
 
 async function startDiscordTtsBotInternal() {
+  const initializationGeneration = queueGeneration;
+  await initializeDiscordChannelPreferences();
+  if (initializationGeneration !== queueGeneration) return getDiscordBotStatus();
+  if (channelPreferencesError) {
+    runtimeState = "error";
+    lastErrorCode = "configuration_invalid";
+    lastError = channelPreferencesError;
+    return getDiscordBotStatus();
+  }
   if (started) {
     if (runtimeState === "paused") {
       runtimeState = "connected";
@@ -532,6 +596,7 @@ async function startDiscordTtsBotInternal() {
 }
 
 export function startDiscordTtsBot() {
+  if (channelSaving) return Promise.reject(new TRPCError({ code: "CONFLICT", message: "채널 설정 저장이 끝난 뒤 Start bot을 눌러 주세요." }));
   if (startupPromise) return startupPromise;
   startupPromise = startDiscordTtsBotInternal();
   void startupPromise.then(
@@ -582,6 +647,8 @@ export function getDiscordBotStatus(): BotStatus & { tts: ReturnType<typeof getD
     textChannelId: config.textChannelId,
     voiceChannelId: config.voiceChannelId,
     allowedUserId: config.allowedUserId,
+    channelPreferencesError,
+    channelSettingsEditable: canEditChannelSettings(),
     queueDepth: queue.length,
     currentText,
     lastError,

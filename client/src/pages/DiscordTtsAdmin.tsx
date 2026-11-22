@@ -6,6 +6,7 @@ import Navbar from "@/components/Navbar";
 import Footer from "@/components/Footer";
 import { BrandPageHero } from "@/components/BrandPageHero";
 import DiscordVoiceControls from "@/components/DiscordVoiceControls";
+import DiscordChannelControls from "@/components/DiscordChannelControls";
 import DiscordTranscriptControls from "@/components/DiscordTranscriptControls";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -50,6 +51,7 @@ export default function DiscordTtsAdmin() {
     refetchInterval: 2_000,
     refetchIntervalInBackground: false,
   });
+  const [channelSavePending, setChannelSavePending] = useState(false);
   const [remoteEnabled, setRemoteEnabled] = useState(true);
   const [apiKey, setApiKey] = useState("");
   const [message, setMessage] = useState<string | null>(null);
@@ -77,7 +79,7 @@ export default function DiscordTtsAdmin() {
     onSuccess: async result => { setMessage(result.message); await botStatusQuery.refetch(); },
     onError: error => setMessage(error.message),
   });
-  const startBotMutation = trpc.discordTts.startBot.useMutation({ onSuccess: () => void botStatusQuery.refetch() });
+  const startBotMutation = trpc.discordTts.startBot.useMutation({ onSuccess: () => void botStatusQuery.refetch(), onError: error => setMessage(error.message) });
   const pauseBotMutation = trpc.discordTts.pauseBot.useMutation({ onSuccess: () => void botStatusQuery.refetch() });
   const stopBotMutation = trpc.discordTts.stopBot.useMutation({ onSuccess: () => void botStatusQuery.refetch() });
   const retryMessageMutation = trpc.discordTts.retryLastMessage.useMutation({
@@ -171,11 +173,12 @@ export default function DiscordTtsAdmin() {
               </Button>
             </div>}
             <div className="flex flex-wrap gap-3">
-              <Button onClick={() => startBotMutation.mutate()} disabled={startBotMutation.isPending || botConnecting || botStatus?.state === "connected"} className="bg-[#17324D] text-white hover:bg-[#245170]">{startBotMutation.isPending || botConnecting ? <Loader2 className="animate-spin" size={16} /> : <Wifi size={16} />} {botConnecting ? "연결 중…" : botStatus?.state === "paused" ? "Resume bot" : "Start bot"}</Button>
+              <Button onClick={() => startBotMutation.mutate()} disabled={!botStatus || channelSavePending || !!botStatus.channelPreferencesError || startBotMutation.isPending || botConnecting || botStatus.state === "connected"} className="bg-[#17324D] text-white hover:bg-[#245170]">{startBotMutation.isPending || botConnecting ? <Loader2 className="animate-spin" size={16} /> : <Wifi size={16} />} {botConnecting ? "연결 중…" : botStatus?.state === "paused" ? "Resume bot" : "Start bot"}</Button>
               <Button variant="outline" onClick={() => pauseBotMutation.mutate()} disabled={pauseBotMutation.isPending || botStatus?.state !== "connected"} className="border-[#DCE4E7] text-[#17324D]">{pauseBotMutation.isPending ? <Loader2 className="animate-spin" size={16} /> : <Radio size={16} />} Pause queue</Button>
               <Button variant="outline" onClick={() => stopBotMutation.mutate()} disabled={stopBotMutation.isPending || botStatus?.state === "stopped" || botStatus?.state === "disabled"} className="border-[#DCE4E7] text-[#17324D]">{stopBotMutation.isPending ? <Loader2 className="animate-spin" size={16} /> : <WifiOff size={16} />} Stop bot</Button>
             </div>
             {botStatus?.lastFailed?.paragraphBatchId && <p className="text-sm text-red-800">원고 송출 실패는 아래 문단 제어 패널에서 확인한 뒤 문단 전체를 재송출해 주세요.</p>}
+            <DiscordChannelControls runtime={botStatus} onSavingChange={setChannelSavePending} onSaved={() => { void botStatusQuery.refetch(); }} />
             <DiscordTranscriptControls runtime={botStatus} onQueued={() => { void botStatusQuery.refetch(); }} />
             {botStatus?.history?.length ? <div className="overflow-x-auto rounded-lg border border-[#DCE4E7]"><table className="w-full min-w-[38rem] text-left text-sm"><thead className="bg-[#F4F6F7] text-xs uppercase tracking-wider text-[#607A91]"><tr><th className="px-4 py-3">Sentence</th><th className="px-4 py-3">Engine</th><th className="px-4 py-3">Status</th><th className="px-4 py-3">Latency</th></tr></thead><tbody>{botStatus.history.slice(0, 8).map((item) => <tr key={item.id} className="border-t border-[#E7EEF1]"><td className="max-w-[20rem] truncate px-4 py-3 text-[#17324D]">{item.text}</td><td className="px-4 py-3 text-[#607A91]">{item.engine === "deepinfra-inworld" ? "DeepInfra Inworld" : item.engine === "local-fallback" ? "Local fallback" : "—"}</td><td className="px-4 py-3 capitalize text-[#607A91]">{item.status}</td><td className="px-4 py-3 text-[#607A91]">{item.latencyMs ? `${item.latencyMs} ms` : "—"}</td></tr>)}</tbody></table></div> : <p className="text-sm text-[#607A91]">No Discord sentences have been processed yet.</p>}
           </CardContent>

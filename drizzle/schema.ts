@@ -251,6 +251,13 @@ export const discordTtsPreferences = mysqlTable("discord_tts_preferences", {
   updatedAtMs: bigint("updatedAtMs", { mode: "number" }).notNull(),
 });
 
+// Administrator-only channel routing preferences. No token, sender ID or audio.
+export const discordChannelPreferences = mysqlTable("discord_channel_preferences", {
+  id: int("id").primaryKey(),
+  channels: json("channels").$type<{ guildId: string; voiceChannelId: string; textChannelId: string }>().notNull(),
+  updatedAtMs: bigint("updatedAtMs", { mode: "number" }).notNull(),
+});
+
 // Contact form submissions from the Connect page.
 export const contactMessages = mysqlTable("contact_messages", {
   id: int("id").autoincrement().primaryKey(),

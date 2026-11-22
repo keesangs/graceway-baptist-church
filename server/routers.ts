@@ -83,7 +83,8 @@ import {
   sendNewsletterSubscriptionConfirmedEmail,
 } from "./newsletterSubscriptionEmail";
 import { configureDiscordTtsAndSave, convertAudioForDiscord, getDiscordTtsStatus, initializeDiscordTtsPreferences, listDiscordTtsVoices, synthesizeDiscordText } from "./discordTts";
-import { getDiscordBotStatus, pauseDiscordTtsBot, queueDiscordTtsTest, retryLastDiscordTtsMessage, startDiscordTtsBot, stopDiscordTtsBot } from "./discordBot";
+import { discordChannelInputSchema } from "../shared/discordChannelControls";
+import { configureDiscordChannels, initializeDiscordChannelPreferences, getDiscordBotStatus, pauseDiscordTtsBot, queueDiscordTtsTest, retryLastDiscordTtsMessage, startDiscordTtsBot, stopDiscordTtsBot } from "./discordBot";
 import { discordPcmToWav, smoothDiscordSentencePcm } from "./discordAudio";
 import { discordTranscriptRouter } from "./discordTranscript";
 
@@ -228,7 +229,8 @@ export const appRouter = router({
   discordTts: router({
     status: adminProcedure.query(async () => { await initializeDiscordTtsPreferences(); return getDiscordTtsStatus(); }),
     voices: adminProcedure.input(z.object({ refresh: z.boolean().optional() }).optional()).query(({ input }) => listDiscordTtsVoices(input?.refresh)),
-    botStatus: adminProcedure.query(() => getDiscordBotStatus()),
+    botStatus: adminProcedure.query(async () => { await initializeDiscordChannelPreferences(); return getDiscordBotStatus(); }),
+    configureChannels: adminProcedure.input(discordChannelInputSchema).mutation(({ input }) => configureDiscordChannels(input)),
     // Voice login and UDP IP discovery can outlive the dashboard request. Start
     // in the server process and let the two-second status poll report progress.
     startBot: adminProcedure.mutation(() => {

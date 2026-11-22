@@ -1,3 +1,4 @@
+vi.mock("../client/src/components/DiscordChannelControls", () => ({ default: () => null }));
 // @vitest-environment jsdom
 import React, { createElement } from "react";
 import { cleanup, render, screen, waitFor } from "@testing-library/react";

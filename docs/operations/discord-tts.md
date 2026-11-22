@@ -80,3 +80,13 @@ voice 선택은 즉시, slider는 400 ms debounce/0.01 step으로 부분 patch�
 코드 변경 검증은 `package.json`의 `pnpm check`, `pnpm test`, `pnpm build`가 기준입니다. 좁힌 예: `pnpm exec vitest run server/discord-paragraph-runtime.test.ts server/discord-transcript-api.test.ts server/discord-transcript-ui.test.ts`. 관련 테스트는 mock provider/DB/client 또는 로컬 synthetic fixture를 사용하지만 실행 전 대상/설정을 검토하세요. build는 산출물을 작성하고 live smoke script/start는 실제 봇·외부 요청을 수행할 수 있습니다. **한 파일만 쓰는 문서 작업에는 이들 실행·migration·배포가 불필요합니다.** `pnpm format`은 저장소 전체를 수정하므로 사용하지 마세요.
 
 **2026-11-20 verified — 과거 숫자(이번 재실행 아님):** todo는 whole-paragraph 전환 때 **79 Vitest files/396 tests** + TypeScript/build 통과(원래2026-11-18), 최신 별도 기도 화면 변경 때 전체 **80 files/414 tests** + TypeScript/build 통과(2026-11-20)를 기록합니다. 새 실행 결과로 인용하지 마세요. 2026-11-18 수동 문단 실서비스 관찰은 첫 문단만 **1 추가 Inworld request/1 history item/1 완료 단위**, 다음 문단 미송출, gap22 ms/underflow0이었습니다. 한 번의 관찰이지 현재 runtime/모든 청취 환경의 보증이 아닙니다. 후속 채팅은 최신 코드와 먼저 대조하고, 과거 수치 재현만을 위해 허가 없이 송출·재배포하지 마세요.
+
+## 5. Channel ID controls — 2026-11-22
+
+`/admin/discord-tts` runtime 카드의 **디스코드 채널 설정**에서 Voice Channel ID와 Text Channel ID를 문자열로 입력합니다. Guild ID는 읽기 전용이며 allowed sender ID·토큰·음성 옵션은 변경하지 않습니다. **Stop bot → ID 수정 → 채널 ID 저장 → Start bot** 순서입니다. connected/paused/error/starting/reconnecting 또는 처리·퇴역·저장 진행 중에는 서버가 변경을 거절합니다. 채널 저장은 재연결이나 음성 송출을 하지 않습니다.
+
+`discordTts.configureChannels`는 admin 전용이며 trim 후17–20자리/uint64 snowflake를 검사합니다. 새 `discord_channel_preferences` singleton(migration0022)에 guild/text/voice ID와 UTC milliseconds만 저장하며, 성공한 쓰기 뒤에만 메모리 설정을 적용합니다. Start/중복 저장과 write 경합을 막고 재시작 전에 설정을 복원합니다. 저장된 guild가 현재 환경과 다르거나 읽기가 실패하면 default 채널에 자동 연결하지 않고 오류를 표시합니다. 중지한 뒤 정상 ID를 다시 저장하여 복구하세요.
+
+우선순위는 저장된 routing preferences → 환경변수 → 기존 코드 fallback입니다. 이번에는 사용자 정정에 따라 **Text 채널 환경변수만 변경**했고 Voice ID는 그대로 유지했습니다. 실제 routing 값은 공개 문서에 복사하지 않습니다. 신규 테이블의 초기 row는 비어 있으며 ID 저장 버튼을 누르면 지속 보존됩니다. Discord 채널 삭제/생성 또는 사용자 권한/봇 토큰 변경 기능은 아닙니다. Start 때 guild 채널 조회·text/voice type·voice 권한 검증을 유지합니다.
+
+추가 회귀 검증은 `discord-channel-routing.test.ts`(mock persistence/client), `discord-channel-controls-ui.test.ts`(React), `discord-channel-config.test.ts`(현재 Text 채널의 읽기 전용 API 접근)입니다. 2026-11-22 Sandbox의 Discord/Resend TLS1.3 handshake가 timeout됐으나 TLS1.2로 HTTP 응답이 확인되었습니다. 해당 환경에서 전체 테스트는 `NODE_OPTIONS=--tls-max-v1.2 pnpm test`로 재실행하여 **83 files/453 tests**가 통과했습니다. 실제 운영 TLS·음성 transport는 변경하지 않았으며 읽기 전용 channel test만 curl TLS1.2를 사용합니다. 원고 송출·voice 합성 테스트를 실제 채널에 보내지 않았습니다.
