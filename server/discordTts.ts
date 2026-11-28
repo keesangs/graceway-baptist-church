@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { DEFAULT_VOICE_CONTROLS, INWORLD_PRESET_VOICES } from "../shared/discordVoiceControls";
 import { readVoicePreferences, saveVoicePreferences } from "./discordTtsPreferences";
 import { loadInworldVoiceCatalog } from "./discordVoiceCatalog";
+import { applyDiscordTempo } from "./discordTempo";
 
 const DEFAULT_REMOTE_URL = "https://api.deepinfra.com/v1/inference/inworld-ai/realtime-tts-1.5-mini";
 const DEFAULT_TIMEOUT_MS = 30_000;
@@ -189,7 +190,9 @@ async function synthesizeDeepInfra(text: string, currentSettings: DiscordTtsSett
         voice: currentSettings.speaker,
         language: "en",
         output_format: "wav",
-        speaking_rate: currentSettings.speed,
+        // Hosted rate was weak/nonlinear in measured audio. Synthesize at native
+        // tempo, then apply the snapshot multiplier once, preserving pitch.
+        speaking_rate: 1,
         temperature: currentSettings.temperature,
       }),
       signal: controller.signal,
@@ -321,9 +324,9 @@ function convertAudioNatively(audio: Buffer, format: TtsAudioFormat) {
   return decoded ? resampleToDiscordPcm(decoded) : null;
 }
 
-export async function convertAudioForDiscord(audio: Buffer, format: TtsAudioFormat) {
+export async function convertAudioForDiscord(audio: Buffer, format: TtsAudioFormat, playbackRate = 1) {
   const native = convertAudioNatively(audio, format);
-  if (native?.length) return native;
+  if (native?.length) return applyDiscordTempo(native, playbackRate);
   const ffmpeg = process.env.FFMPEG_PATH ?? "ffmpeg";
   const inputCandidates = format === "wav"
     ? [["-i", "pipe:0"], ["-f", "wav", "-i", "pipe:0"]]
@@ -331,7 +334,8 @@ export async function convertAudioForDiscord(audio: Buffer, format: TtsAudioForm
   let lastError: unknown;
   for (const inputArgs of inputCandidates) {
     try {
-      return await runProcess(ffmpeg, ["-hide_banner", "-loglevel", "error", "-nostdin", ...inputArgs, "-f", "s16le", "-ar", "48000", "-ac", "2", "pipe:1"], audio);
+      const pcm = await runProcess(ffmpeg, ["-hide_banner", "-loglevel", "error", "-nostdin", ...inputArgs, "-f", "s16le", "-ar", "48000", "-ac", "2", "pipe:1"], audio);
+      return applyDiscordTempo(pcm, playbackRate);
     } catch (error) {
       lastError = error;
     }
@@ -382,8 +386,9 @@ export function configureDiscordTts(input: {
 export async function synthesizeDiscordText(text: string, requestedSettings?: DiscordTtsSettings) {
   await initializeDiscordTtsPreferences();
   const sentenceSettings = { ...(requestedSettings ?? settings) };
+  validateControls(sentenceSettings);
   const spoken = text.replace(/https?:\/\/\S+/g, " link ").replace(/<@!?\d+>/g, " mention ").trim();
-  if (!spoken) return { audio: Buffer.alloc(0), engine: null as TtsEngine | null, format: "pcm_s16le_24khz_mono" as const, latencyMs: 0 };
+  if (!spoken) return { audio: Buffer.alloc(0), engine: null as TtsEngine | null, format: "pcm_s16le_24khz_mono" as const, latencyMs: 0, playbackRate: 1 };
 
   requestCount += 1;
   lastRequestAt = new Date().toISOString();
@@ -401,7 +406,7 @@ export async function synthesizeDiscordText(text: string, requestedSettings?: Di
       state = "ready";
       lastError = null;
       completedCount += 1;
-      return { audio, engine: "deepinfra-inworld" as const, format: "wav" as const, latencyMs: lastLatencyMs };
+      return { audio, engine: "deepinfra-inworld" as const, format: "wav" as const, latencyMs: lastLatencyMs, playbackRate: sentenceSettings.speed };
     } catch (error) {
       remoteError = errorText(error);
     }
@@ -416,7 +421,8 @@ export async function synthesizeDiscordText(text: string, requestedSettings?: Di
     state = "fallback";
     lastError = remoteError === "remote disabled" ? null : `DeepInfra: ${remoteError}`;
     completedCount += 1;
-    return { audio, engine: "local-fallback" as const, format: "pcm_s16le_24khz_mono" as const, latencyMs: lastLatencyMs };
+    // espeak already applies sentenceSettings.speed. Never double-stretch it.
+    return { audio, engine: "local-fallback" as const, format: "pcm_s16le_24khz_mono" as const, latencyMs: lastLatencyMs, playbackRate: 1 };
   } catch (error) {
     currentEngine = null;
     state = "error";

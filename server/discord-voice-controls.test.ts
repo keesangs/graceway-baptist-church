@@ -50,14 +50,15 @@ describe("Inworld catalog and actual controls", () => {
     expect(fetcher).toHaveBeenCalledTimes(6);
   });
 
-  it("actually sends precise rate and temperature and excludes unsupported instructions", async () => {
+  it("uses native provider rate and returns precise playback multiplier, preserving temperature", async () => {
     vi.stubEnv("DEEPINFRA_API_KEY", "test-key");
     const fetcher = vi.fn().mockResolvedValue(new Response(Buffer.from("RIFF-test"), { headers: { "content-type": "audio/wav" } }));
     vi.stubGlobal("fetch", fetcher);
     configureDiscordTts({ speed: 1.13, temperature: 0.82, instruct: "not a supported hosted parameter" });
-    await synthesizeDiscordText("Welcome.");
+    const result = await synthesizeDiscordText("Welcome.");
     const body = JSON.parse(fetcher.mock.calls[0][1].body);
-    expect(body).toMatchObject({ voice: "Dennis", speaking_rate: 1.13, temperature: 0.82, output_format: "wav" });
+    expect(body).toMatchObject({ voice: "Dennis", speaking_rate: 1, temperature: 0.82, output_format: "wav" });
+    expect(result.playbackRate).toBe(1.13);
     expect(body.instruct).toBeUndefined();
     expect(body.instructions).toBeUndefined();
   });
@@ -80,9 +81,9 @@ describe("Inworld catalog and actual controls", () => {
     await vi.waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1));
     configureDiscordTts({ speaker: "Ashley", speed: 1.32, temperature: 0.88 });
     release(new Response(Buffer.from("RIFF-test"), { headers: { "content-type": "audio/wav" } }));
-    await speaking;
+    expect((await speaking).playbackRate).toBe(1.1);
     const call = fetcher.mock.calls[0] as unknown as [string, { body: string }];
-    expect(JSON.parse(call[1].body)).toMatchObject({ voice: "Dennis", speaking_rate: 1.1, temperature: 1.1 });
+    expect(JSON.parse(call[1].body)).toMatchObject({ voice: "Dennis", speaking_rate: 1, temperature: 1.1 });
     expect(getDiscordTtsStatus().settings.speaker).toBe("Ashley");
   });
 

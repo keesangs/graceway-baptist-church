@@ -30,7 +30,7 @@ describe("Discord live worship TTS runtime", () => {
     expect(runtimeSource).toContain("message.author.id !== config.allowedUserId");
     expect(runtimeSource).toContain("GatewayIntentBits.MessageContent");
     expect(runtimeSource).toContain("GatewayIntentBits.GuildVoiceStates");
-    expect(runtimeSource).toContain("convertAudioForDiscord(result.audio, result.format)");
+    expect(runtimeSource).toContain("convertAudioForDiscord(result.audio, result.format, result.playbackRate)");
     expect(runtimeSource).toContain("guild.channels.fetch(config.textChannelId)");
     expect(runtimeSource).toContain("PermissionFlagsBits.Connect");
     expect(runtimeSource).toContain("PermissionFlagsBits.Speak");

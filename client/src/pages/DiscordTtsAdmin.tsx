@@ -56,7 +56,7 @@ export default function DiscordTtsAdmin() {
   const [apiKey, setApiKey] = useState("");
   const [message, setMessage] = useState<string | null>(null);
   const [testResult, setTestResult] = useState<string | null>(null);
-  const [previewAudio, setPreviewAudio] = useState<{ original: string; converted: string; smoothed: string } | null>(null);
+  const [previewAudio, setPreviewAudio] = useState<{ original: string; converted: string; smoothed: string; playbackRate: number } | null>(null);
   const status = statusQuery.data;
   const configureMutation = trpc.discordTts.configure.useMutation({
     onSuccess: async (next) => {
@@ -70,7 +70,7 @@ export default function DiscordTtsAdmin() {
   const testMutation = trpc.discordTts.test.useMutation({
     onSuccess: async (result) => {
       setTestResult(`${result.engine === "deepinfra-inworld" ? "DeepInfra Inworld" : "Local fallback"} generated ${result.bytes.toLocaleString()} bytes in ${result.latencyMs} ms.`);
-      setPreviewAudio({ original: `data:audio/wav;base64,${result.originalWavBase64}`, converted: `data:audio/wav;base64,${result.convertedWavBase64}`, smoothed: `data:audio/wav;base64,${result.smoothedWavBase64}` });
+      setPreviewAudio({ original: `data:audio/wav;base64,${result.originalWavBase64}`, converted: `data:audio/wav;base64,${result.convertedWavBase64}`, smoothed: `data:audio/wav;base64,${result.smoothedWavBase64}`, playbackRate: result.playbackRate });
       await statusQuery.refetch();
     },
     onError: (error) => { setPreviewAudio(null); setTestResult(error.message); },
@@ -200,9 +200,10 @@ export default function DiscordTtsAdmin() {
             <div className="space-y-4 rounded-lg border border-[#DCE4E7] p-4">
               <p className="text-sm text-[#17324D]">① Test short sentence → 원본과 변환 음성을 브라우저에서 듣기 ② Discord 송출 테스트 → Discord에서 비교 듣기</p>
               <p className="text-xs text-[#607A91]">Preview bypasses Discord. 원본은 정상인데 Discord에서만 끊기면 송출 타이밍·네트워크 경로를 확인합니다. 테스트 음성은 저장하지 않습니다.</p>
+              <p className="text-xs text-[#607A91]">Inworld 원본은 기본 속도 1.00×입니다. 배속은 변환 음성과 경계 보정 음성에만 적용됩니다. 설정을 바꾸면 새 테스트로 다시 생성해 주세요. Local fallback은 엔진에서 이미 배속을 적용합니다.</p>
               {previewAudio && <div className="grid gap-4 md:grid-cols-3">
                 <div><p className="mb-2 text-sm font-semibold text-[#17324D]">원본 음성 / Original TTS</p><audio key={previewAudio.original} src={previewAudio.original} controls preload="metadata" className="w-full" aria-label="Original TTS audio preview" /></div>
-                <div><p className="mb-2 text-sm font-semibold text-[#17324D]">변환 음성 / 48 kHz stereo</p><audio key={previewAudio.converted} src={previewAudio.converted} controls preload="metadata" className="w-full" aria-label="Converted audio preview" /></div>
+                <div><p className="mb-2 text-sm font-semibold text-[#17324D]">변환 음성 / 48 kHz stereo · {previewAudio.playbackRate.toFixed(2)}× 보정</p><audio key={previewAudio.converted} src={previewAudio.converted} controls preload="metadata" className="w-full" aria-label="Converted audio preview" /></div>
                 <div><p className="mb-2 text-sm font-semibold text-[#17324D]">경계 보정 음성 / Smoothed edges</p><audio key={previewAudio.smoothed} src={previewAudio.smoothed} controls preload="metadata" className="w-full" aria-label="Boundary-smoothed audio preview" /><p className="mt-2 text-xs text-[#607A91]">말소리를 자르지 않고 시작·끝만 부드럽게 처리합니다. Discord 인코더의 추가 무음은 이 WAV 비교에 포함되지 않습니다.</p></div>
               </div>}
               <Button variant="outline" onClick={() => testDiscordMutation.mutate({ text: "Welcome to Graceway Baptist Church." })} disabled={testDiscordMutation.isPending || botStatus?.state !== "connected"} className="text-[#17324D]">

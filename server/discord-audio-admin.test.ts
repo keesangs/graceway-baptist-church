@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { appRouter } from "./routers";
 import type { TrpcContext } from "./_core/context";
 import { discordPcmToWav, smoothDiscordSentencePcm } from "./discordAudio";
-import { resetDiscordTtsForTests } from "./discordTts";
+import { configureDiscordTts, resetDiscordTtsForTests } from "./discordTts";
 
 vi.mock("./discordTtsPreferences", () => ({ readVoicePreferences: vi.fn().mockResolvedValue(null), saveVoicePreferences: vi.fn().mockResolvedValue(undefined) }));
 
@@ -28,6 +28,7 @@ describe("administrator-only audio comparison", () => {
 
   it("returns original and converted WAV previews only to an administrator, without secrets", async () => {
     vi.stubEnv("DEEPINFRA_API_KEY", "never-return-this-key");
+    configureDiscordTts({ speed: 1 });
     const pcm = Buffer.alloc(48_000 * 4 / 10);
     for (let offset = 0; offset < pcm.length; offset += 2) pcm.writeInt16LE(12_000, offset);
     const original = discordPcmToWav(pcm);
@@ -44,6 +45,20 @@ describe("administrator-only audio comparison", () => {
     expect(smoothed.readInt16LE(smoothed.length - 2)).toBe(0);
     expect(result.durationMs).toBe(100);
     expect(JSON.stringify(result)).not.toContain("never-return-this-key");
+  });
+
+  it("keeps provider original at native tempo and rate-adjusts both playback previews", async () => {
+    vi.stubEnv("DEEPINFRA_API_KEY", "synthetic-test-key");
+    configureDiscordTts({ speed: 0.75 });
+    const original = discordPcmToWav(Buffer.alloc(48_000 * 4));
+    const fetcher = vi.fn().mockResolvedValue(new Response(original, { headers: { "content-type": "audio/wav" } }));
+    vi.stubGlobal("fetch", fetcher);
+    const result = await appRouter.createCaller(context("admin")).discordTts.test({ text: "Synthetic preview." });
+    expect(result.playbackRate).toBe(0.75);
+    expect(JSON.parse(fetcher.mock.calls[0][1].body).speaking_rate).toBe(1);
+    expect(Buffer.from(result.originalWavBase64, "base64")).toEqual(original);
+    for (const data of [result.convertedWavBase64, result.smoothedWavBase64]) expect(Buffer.from(data, "base64").length).toBe(44 + Math.round(48_000 / 0.75) * 4);
+    expect(result.durationMs).toBe(1333);
   });
 
   it("does not claim playback when the bot is stopped", async () => {

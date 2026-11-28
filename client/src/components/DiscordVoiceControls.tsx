@@ -12,7 +12,7 @@ export default function DiscordVoiceControls({ settings, onSaved }: { settings?:
   const [filter, setFilter] = useState("");
   const [saveState, setSaveState] = useState<"idle" | "waiting" | "saving" | "saved" | "error">("idle");
   const [error, setError] = useState<string | null>(null);
-  const version = useRef(0);
+  const inFlight = useRef(false);
   const dirty = useRef(false);
   const pendingPatch = useRef<Patch>({});
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -27,36 +27,47 @@ export default function DiscordVoiceControls({ settings, onSaved }: { settings?:
   function flush() {
     if (timer.current) clearTimeout(timer.current);
     timer.current = null;
+    if (inFlight.current) return;
     const patch = pendingPatch.current;
     pendingPatch.current = {};
     if (!Object.keys(patch).length) return;
-    const epoch = version.current;
+    inFlight.current = true;
     setSaveState("saving");
     save.mutate(patch, {
       onSuccess: next => {
-        onSaved();
-        if (epoch !== version.current) return;
+        inFlight.current = false;
+        if (Object.keys(pendingPatch.current).length) {
+          // Keep newer drafts visible; honor an unexpired slider debounce.
+          if (timer.current) setSaveState("waiting");
+          else flush();
+          return;
+        }
         dirty.current = false;
         setControls({ speaker: next.settings.speaker, speed: next.settings.speed, temperature: next.settings.temperature });
         setSaveState("saved");
         setError(null);
+        onSaved();
       },
       onError: failure => {
-        if (epoch !== version.current) return;
+        inFlight.current = false;
+        // Retry all unacknowledged fields, with newer intent taking precedence.
+        pendingPatch.current = { ...patch, ...pendingPatch.current };
+        // Pause on failure: only a subsequent edit or explicit retry restarts saving.
+        if (timer.current) clearTimeout(timer.current);
+        timer.current = null;
         setSaveState("error");
         setError(failure.message);
       },
     });
   }
   function change(patch: Patch, immediate = false) {
-    version.current += 1;
     dirty.current = true;
     setControls(current => ({ ...current, ...patch }));
     pendingPatch.current = { ...pendingPatch.current, ...patch };
     setError(null);
     if (immediate) flush();
     else {
-      setSaveState("waiting");
+      setSaveState(inFlight.current ? "saving" : "waiting");
       if (timer.current) clearTimeout(timer.current);
       timer.current = setTimeout(flush, 400);
     }
@@ -72,7 +83,7 @@ export default function DiscordVoiceControls({ settings, onSaved }: { settings?:
   const disabled = !settings;
   return <section className="space-y-5 rounded-xl border border-[#DCE4E7] bg-[#F4F6F7] p-4 sm:p-6" aria-label="Voice selection and fine controls">
     <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-start">
-      <div><h3 className="text-lg font-semibold text-[#17324D]">음성 선택 · 세부 조절 / Voice controls</h3><p className="mt-1 text-sm text-[#607A91]">음성 선택은 즉시 적용됩니다. 슬라이더는 조절을 멈추면 자동 저장되며 다음 문장부터 반영됩니다.</p></div>
+      <div><h3 className="text-lg font-semibold text-[#17324D]">음성 선택 · 세부 조절 / Voice controls</h3><p className="mt-1 text-sm text-[#607A91]">음성 선택은 즉시 저장을 요청합니다. 슬라이더는 조절을 멈추면 자동 저장되며 저장 완료 후 다음 합성 문장·문단부터 반영됩니다.</p></div>
       <p className="flex shrink-0 items-center gap-1 text-sm text-[#17324D]" role="status" aria-live="polite">
         {saveState === "saving" ? <Loader2 size={14} className="animate-spin" /> : saveState === "saved" ? <Check size={14} className="text-emerald-600" /> : null}
         {saveState === "saving" ? "적용·저장 중…" : saveState === "waiting" ? "변경 적용 대기…" : saveState === "saved" ? "적용·저장 완료" : saveState === "error" ? "저장 실패" : "저장된 설정 사용 중"}
@@ -99,7 +110,7 @@ export default function DiscordVoiceControls({ settings, onSaved }: { settings?:
           <div className="flex items-center justify-between gap-2"><label htmlFor={`voice-${key}`} className="text-sm font-semibold text-[#17324D]">{label}</label><output htmlFor={`voice-${key}`} className="rounded-md bg-[#F4F6F7] px-2 py-1 font-mono text-sm font-bold text-[#17324D]">{controls[key].toFixed(2)}{isSpeed ? "×" : ""}</output></div>
           <input id={`voice-${key}`} aria-label={label} aria-valuetext={`${controls[key].toFixed(2)}${isSpeed ? " times" : " temperature"}`} type="range" min={limits.min} max={limits.max} step={0.01} value={controls[key]} onChange={e => adjust(key, Number(e.target.value))} disabled={disabled} className="mt-4 h-7 w-full cursor-pointer accent-[#C9973E] focus-visible:outline-2 focus-visible:outline-[#2F6F9F]" />
           <div className="flex items-center justify-between gap-2 text-xs text-[#607A91]"><span>{isSpeed ? "0.50× · 느리게" : "0.00 · 변화 적게"}</span><div className="flex gap-1"><Button variant="outline" size="sm" aria-label={`${label} decrease 0.01`} onClick={() => adjust(key, controls[key] - 0.01)} disabled={disabled || controls[key] <= limits.min}>−</Button><Button variant="outline" size="sm" aria-label={`${label} increase 0.01`} onClick={() => adjust(key, controls[key] + 0.01)} disabled={disabled || controls[key] >= limits.max}>+</Button></div><span>{isSpeed ? "1.50× · 빠르게" : "2.00 · 변화 크게"}</span></div>
-          <p className="mt-3 text-xs leading-relaxed text-[#607A91]">{isSpeed ? "기본 1.10×. 실제 Inworld speaking_rate에 반영되며 음높이를 임의로 변경하지 않습니다." : "Temperature로 표현의 변화량을 조절합니다. 감정·음높이의 정확한 지정은 아니며, 높은 값은 음성이 덜 안정적일 수 있습니다."}</p>
+          <p className="mt-3 text-xs leading-relaxed text-[#607A91]">{isSpeed ? "음높이를 유지하는 오디오 배속 보정. 다음 합성 문장·문단부터 적용되며 이미 재생 중인 오디오는 바뀌지 않습니다." : "Temperature로 표현의 변화량을 조절합니다. 감정·음높이의 정확한 지정은 아니며, 높은 값은 음성이 덜 안정적일 수 있습니다."}</p>
         </div>;
       })}
     </div>

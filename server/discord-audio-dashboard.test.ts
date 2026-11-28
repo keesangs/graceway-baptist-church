@@ -30,7 +30,7 @@ vi.mock("@/lib/trpc", () => {
         boundarySmoothing: { fadeInMs: 6, fadeOutMs: 12, encoderTailMs: 60 } } }, refetch: mocks.refetch }) },
     configure: generic, startBot: generic, pauseBot: generic, stopBot: generic, retryLastMessage: generic,
     test: { useMutation: (options: { onSuccess: (data: unknown) => Promise<void> }) => ({ isPending: false, mutate: () => {
-      mocks.preview(); void options.onSuccess({ engine: "deepinfra-inworld", bytes: 100, latencyMs: 200, originalWavBase64: "UklGRg==", convertedWavBase64: "UklGRg==", smoothedWavBase64: "UklGRg==" });
+      mocks.preview(); void options.onSuccess({ engine: "deepinfra-inworld", bytes: 100, latencyMs: 200, playbackRate: 0.75, originalWavBase64: "UklGRg==", convertedWavBase64: "UklGRg==", smoothedWavBase64: "UklGRg==" });
     } }) },
     testDiscord: { useMutation: () => ({ isPending: false, mutate: mocks.voice }) },
   } } };
@@ -47,6 +47,8 @@ describe("audio diagnosis dashboard", () => {
     await waitFor(() => expect(screen.getByLabelText("Original TTS audio preview")).toBeTruthy());
     expect(screen.getByLabelText("Converted audio preview").getAttribute("src")).toMatch(/^data:audio\/wav;base64,/);
     expect(screen.getByLabelText("Boundary-smoothed audio preview").getAttribute("src")).toMatch(/^data:audio\/wav;base64,/);
+    expect(screen.getByText(/48 kHz stereo · 0.75× 보정/)).toBeTruthy();
+    expect(screen.getByText(/Inworld 원본은 기본 속도 1.00×/)).toBeTruthy();
     expect(mocks.preview).toHaveBeenCalledTimes(1);
     expect(mocks.voice).not.toHaveBeenCalled();
   });

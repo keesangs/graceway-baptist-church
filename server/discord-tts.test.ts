@@ -38,9 +38,10 @@ describe("Discord DeepInfra TTS", () => {
       voice: "Dennis",
       language: "en",
       output_format: "wav",
-      speaking_rate: 1.1,
+      speaking_rate: 1,
       temperature: 1.1,
     });
+    expect(result.playbackRate).toBe(1.1);
     expect(getDiscordTtsStatus()).toMatchObject({ lastEngine: "deepinfra-inworld", completedCount: 1, failedCount: 0 });
   });
 

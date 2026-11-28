@@ -248,7 +248,7 @@ export const appRouter = router({
       .input(z.object({ text: z.string().trim().min(1).max(250) }))
       .mutation(async ({ input }) => {
         const result = await synthesizeDiscordText(input.text);
-        const pcm = await convertAudioForDiscord(result.audio, result.format);
+        const pcm = await convertAudioForDiscord(result.audio, result.format, result.playbackRate);
         const convertedWav = discordPcmToWav(pcm);
         if (convertedWav.length > 8_000_000) throw new TRPCError({ code: "BAD_REQUEST", message: "Use a shorter sentence for the audio preview." });
         const smoothedWav = discordPcmToWav(smoothDiscordSentencePcm(pcm));
@@ -257,6 +257,7 @@ export const appRouter = router({
         return {
           engine: result.engine, latencyMs: result.latencyMs, bytes: result.audio.length,
           durationMs: Math.round(pcm.length / 192),
+          playbackRate: result.playbackRate,
           originalWavBase64: (result.format === "wav" ? result.audio : convertedWav).toString("base64"),
           convertedWavBase64: convertedWav.toString("base64"),
           smoothedWavBase64: smoothedWav.toString("base64"),

@@ -328,7 +328,7 @@ async function processQueue() {
         item.engine = result.engine;
         item.latencyMs = result.latencyMs;
         stage = "audio_conversion";
-        const pcm = await convertAudioForDiscord(result.audio, result.format);
+        const pcm = await convertAudioForDiscord(result.audio, result.format, result.playbackRate);
         if (generation !== queueGeneration) break;
         stage = "voice_playback";
         await playPcm(pcm);
