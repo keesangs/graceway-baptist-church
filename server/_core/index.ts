@@ -13,6 +13,7 @@ import { registerWeeklyNewsletterDeliveryWebhook } from "../weeklyNewsletterDeli
 import { registerGooglePhotosRoutes } from "../googlePhotosRoutes";
 import { registerCanonicalPublicDomainRedirect } from "../canonicalDomain";
 import { startDiscordTtsBot } from "../discordBot";
+import { registerPublicRuntimeRoutes } from "./publicRuntime";
 
 function isPortAvailable(port: number): Promise<boolean> {
   return new Promise(resolve => {
@@ -36,6 +37,7 @@ async function findAvailablePort(startPort: number = 3000): Promise<number> {
 async function startServer() {
   const app = express();
   const server = createServer(app);
+  registerPublicRuntimeRoutes(app);
   registerCanonicalPublicDomainRedirect(app);
   registerWeeklyNewsletterDeliveryWebhook(app);
   // Configure body parser with larger size limit for file uploads

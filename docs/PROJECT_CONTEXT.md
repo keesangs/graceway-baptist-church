@@ -8,6 +8,14 @@
 
 2026-11-21 GitHub 점검 시 로컬과 원격 `main`은 모두 **b10db9c7** 코드 체크포인트까지 같았습니다. 따라서 최근 코드가 사라진 것이 아니라 컨텍스트 진입점·운영 설명·외부 제작 자료 색인이 부족했던 상태입니다. 이번 문서 커밋은 그 공백을 보완하며, 운영 웹사이트를 재배포하지 않습니다. 이후 변경은 Git history와 이 문서/작업 기록을 함께 갱신하세요.
 
+## OpenAI live interpretation pilot — December 18, 2026
+
+`/admin/discord-tts` now includes a separate administrator-only Korean-to-English browser trial using `gpt-realtime-translate`. It requires explicit consent and Start, with microphone/mixer selection, English audio/captions, Stop, a 120-second browser cap and no automatic reconnect. It does not broadcast to Discord. Preserve existing saved Dennis/rate/temperature, channel preferences and manual next-paragraph clicks; the operator's saved rate was 0.75 in the last confirmed speaking-rate work, and this feature does not reset it.
+
+`GRACEWAY_OPENAI_API_KEY` stays in protected server configuration. The browser receives a validated 60-second creation credential, never the permanent key. No audio/caption/credential website persistence or DB migration is introduced. Actual token creation was HTTP 200 on December 16 without audio; that is not a translation-quality or WebRTC verification. Final December 18 checks passed TypeScript, 89 Vitest files/514 tests and production build; desktop/mobile panel QA used a clearly labeled isolated synthetic fixture. Actual operator microphone and bilingual listening are still required. Check the checkpoint/publication receipt rather than inferring a live release from these local checks.
+
+The restored workspace lacked Dockerfile/deploy configuration; the update restores the existing production entrypoint with pinned Node/pnpm, audio tools and an unauthenticated readiness path. Runtime public configuration is explicitly allowlisted for login/maps/analytics, never server keys. Existing domains and Reserved hosting are preserved. Details and operation: [OpenAI trial runbook](operations/openai-live-translation.md), root `requirements.md` and `architecture.md`.
+
 ## 최근 변경과 확정 기준
 
 | 변경 | 마지막 코드 기준 | 유지할 동작 |

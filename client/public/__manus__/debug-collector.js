@@ -462,7 +462,10 @@
     var method = init.method || (input && input.method) || "GET";
 
     // Don't intercept internal requests
-    if (url.indexOf("/__manus__/") === 0) {
+    // Live interpretation credentials/SDP must stay in memory, not debug logs.
+    if (url.indexOf("/__manus__/") === 0 ||
+        url.indexOf("openaiTranslation.") !== -1 ||
+        url.indexOf("https://api.openai.com/v1/realtime/translations/") === 0) {
       return originalFetch(input, init);
     }
 

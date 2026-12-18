@@ -13,10 +13,20 @@
   </head>
   <body>
     <div id="root"></div>
+    <script src="/api/public-runtime.js"></script>
     <script type="module" src="/src/main.tsx"></script>
-    <script
-      defer
-      src="%VITE_ANALYTICS_ENDPOINT%/umami"
-      data-website-id="%VITE_ANALYTICS_WEBSITE_ID%"></script>
+    <script type="module">
+      const config = window.__GRACEWAY_PUBLIC_CONFIG__ || {};
+      if (config.analyticsEndpoint && config.analyticsWebsiteId) {
+        const source = new URL(`${config.analyticsEndpoint}/umami`, window.location.origin);
+        if (["https:", "http:"].includes(source.protocol)) {
+          const script = document.createElement("script");
+          script.defer = true;
+          script.src = source.href;
+          script.dataset.websiteId = config.analyticsWebsiteId;
+          document.head.appendChild(script);
+        }
+      }
+    </script>
   </body>
 </html>

@@ -87,6 +87,7 @@ import { discordChannelInputSchema } from "../shared/discordChannelControls";
 import { configureDiscordChannels, initializeDiscordChannelPreferences, getDiscordBotStatus, pauseDiscordTtsBot, queueDiscordTtsTest, retryLastDiscordTtsMessage, startDiscordTtsBot, stopDiscordTtsBot } from "./discordBot";
 import { discordPcmToWav, smoothDiscordSentencePcm } from "./discordAudio";
 import { discordTranscriptRouter } from "./discordTranscript";
+import { openaiTranslationRouter } from "./openaiTranslationRouter";
 
 
 /** Human-readable labels for the Connect-form topic values, used in staff alerts. */
@@ -226,6 +227,7 @@ export const appRouter = router({
   }),
 
   discordTranscript: discordTranscriptRouter,
+  openaiTranslation: openaiTranslationRouter,
   discordTts: router({
     status: adminProcedure.query(async () => { await initializeDiscordTtsPreferences(); return getDiscordTtsStatus(); }),
     voices: adminProcedure.input(z.object({ refresh: z.boolean().optional() }).optional()).query(({ input }) => listDiscordTtsVoices(input?.refresh)),

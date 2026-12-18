@@ -8,6 +8,7 @@ import { BrandPageHero } from "@/components/BrandPageHero";
 import DiscordVoiceControls from "@/components/DiscordVoiceControls";
 import DiscordChannelControls from "@/components/DiscordChannelControls";
 import DiscordTranscriptControls from "@/components/DiscordTranscriptControls";
+import OpenAiTranslationTrial from "@/components/OpenAiTranslationTrial";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -113,6 +114,7 @@ export default function DiscordTtsAdmin() {
       <Navbar />
       <BrandPageHero eyebrow="Church Staff" title="Discord TTS" description="Control the voice engine used for Admin's live worship text announcements." visual="community" />
       <main className="container mx-auto max-w-5xl space-y-6 py-12">
+        <OpenAiTranslationTrial />
         <Card className="border-[#DCE4E7] bg-white shadow-sm">
           <CardHeader className="border-b border-[#E7EEF1]">
             <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">

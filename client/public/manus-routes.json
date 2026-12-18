@@ -1,0 +1,21 @@
+{
+  "routes": [
+    { "path": "/", "title": "Home" },
+    { "path": "/about", "title": "About" },
+    { "path": "/sermons", "title": "Sermons" },
+    { "path": "/worship", "title": "Worship" },
+    { "path": "/meditation", "title": "Meditation" },
+    { "path": "/ministries", "title": "Ministries" },
+    { "path": "/connect", "title": "Connect" },
+    { "path": "/media", "title": "Media" },
+    { "path": "/events", "title": "Events" },
+    { "path": "/gallery", "title": "Gallery" },
+    { "path": "/privacy", "title": "Privacy Policy" },
+    { "path": "/terms", "title": "Terms of Service" },
+    { "path": "/newsletter/confirm/:token", "title": "Newsletter Confirmation" },
+    { "path": "/newsletter/unsubscribe/:token", "title": "Newsletter Unsubscribe" },
+    { "path": "/admin", "title": "Admin" },
+    { "path": "/admin/daily-bible", "title": "Daily Bible Admin" },
+    { "path": "/admin/discord-tts", "title": "Discord TTS Admin" }
+  ]
+}

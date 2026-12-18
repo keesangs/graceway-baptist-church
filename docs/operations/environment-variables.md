@@ -25,6 +25,7 @@
 - Photos OAuth: `GOOGLE_PHOTOS_CLIENT_ID`, `GOOGLE_PHOTOS_CLIENT_SECRET`, `GOOGLE_PHOTOS_REDIRECT_URI`.
 - Discord: `DISCORD_BOT_TOKEN`, `DISCORD_TRANSLATION_GUILD_ID`, `DISCORD_TRANSLATION_TEXT_CHANNEL_ID`, `DISCORD_TRANSLATION_VOICE_CHANNEL_ID`, `DISCORD_TRANSLATION_ALLOWED_USER_ID`.
 - 실제 원격 TTS: `DEEPINFRA_API_KEY`, `DEEPINFRA_TTS_REMOTE_URL`.
+- OpenAI browser translation trial: `GRACEWAY_OPENAI_API_KEY` — paid OpenAI project key, protected server-side configuration only. Never copy it to a `VITE_` variable or substitute a sandbox `OPENAI_API_KEY`. See [trial runbook](openai-live-translation.md).
 - 선택적 legacy/도구 override: `QWEN_TTS_REMOTE_URL`, `QWEN_TTS_REMOTE_FORMAT`, `QWEN_TTS_REMOTE_TIMEOUT_MS`, `QWEN_TTS_SPEAKER`, `QWEN_TTS_INSTRUCT`, `FFMPEG_PATH`, `ESPEAK_NG_PATH`.
 - 테스트 산출물: `DEEPINFRA_TEST_TEXT`, `DEEPINFRA_TEST_OUTPUT`; 실제 API 호출이 있는 스크립트를 일반 unit test로 오해하지 않습니다.
 

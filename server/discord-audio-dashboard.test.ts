@@ -17,6 +17,7 @@ vi.mock("@/components/Navbar", () => ({ default: () => null }));
 vi.mock("@/components/Footer", () => ({ default: () => null }));
 vi.mock("@/components/BrandPageHero", () => ({ BrandPageHero: () => null }));
 vi.mock("@/components/DiscordTranscriptControls", () => ({ default: () => null }));
+vi.mock("@/components/OpenAiTranslationTrial", () => ({ default: () => null }));
 vi.mock("@/lib/trpc", () => {
   const generic = { useMutation: () => ({ mutate: vi.fn(), isPending: false }) };
   return { trpc: { discordTts: {
