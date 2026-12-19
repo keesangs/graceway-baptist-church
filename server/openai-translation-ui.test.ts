@@ -62,22 +62,18 @@ beforeEach(() => {
   vi.stubGlobal("isSecureContext", true);
   vi.stubGlobal("RTCPeerConnection", Peer);
   mocks.configured = true;
-  mocks.mutateAsync
-    .mockReset()
-    .mockImplementation(async () => ({
-      clientSecret: "ek_synthetic",
-      expiresAt: Date.now() / 1000 + 60,
-      model: "gpt-realtime-translate",
-      targetLanguage: "en",
-      pilotMaxSeconds: 120,
-    }));
+  mocks.mutateAsync.mockReset().mockImplementation(async () => ({
+    clientSecret: "ek_synthetic",
+    expiresAt: Date.now() / 1000 + 60,
+    model: "gpt-realtime-translate",
+    targetLanguage: "en",
+    pilotMaxSeconds: 120,
+  }));
   track = { stop: vi.fn(), onended: null };
-  media = vi
-    .fn()
-    .mockResolvedValue({
-      getTracks: () => [track],
-      getAudioTracks: () => [track],
-    });
+  media = vi.fn().mockResolvedValue({
+    getTracks: () => [track],
+    getAudioTracks: () => [track],
+  });
   Object.defineProperty(navigator, "mediaDevices", {
     configurable: true,
     value: {
@@ -131,6 +127,46 @@ describe("OpenAI trial panel", () => {
     fireEvent.click(screen.getByRole("button", { name: "Refresh inputs" }));
     expect(media).not.toHaveBeenCalled();
     expect(mocks.mutateAsync).not.toHaveBeenCalled();
+  });
+  it("shows exhausted credits, safe failed-step details and a billing link after a rejected handshake", async () => {
+    vi.mocked(fetch).mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          error: {
+            code: "credit_balance_exhausted",
+            message: "private-provider-text",
+          },
+        }),
+        { status: 429 }
+      )
+    );
+    render(React.createElement(OpenAiTranslationTrial));
+    fireEvent.click(screen.getByRole("checkbox"));
+    fireEvent.click(
+      screen.getByRole("button", { name: "Start translation trial" })
+    );
+    await waitFor(() =>
+      expect(screen.getByRole("alert").textContent).toContain(
+        "API credits are exhausted"
+      )
+    );
+    const details = screen.getByLabelText("Translation connection details");
+    expect(details.textContent).toContain("OpenAI speech handshake");
+    expect(details.textContent).toContain("HTTP 429");
+    expect(details.textContent).toContain("credit_balance_exhausted");
+    expect(
+      screen
+        .getByRole("link", { name: "Open OpenAI API billing" })
+        .getAttribute("href")
+    ).toBe("https://platform.openai.com/account/billing");
+    expect(document.body.textContent).not.toContain("private-provider-text");
+    expect(track.stop).toHaveBeenCalled();
+    expect(mocks.mutateAsync).toHaveBeenCalledTimes(1);
+    expect(
+      screen
+        .getByRole("button", { name: "Start translation trial" })
+        .hasAttribute("disabled")
+    ).toBe(false);
   });
   it("selects mixer, starts only by click, prevents duplicate starts and releases resources on Stop", async () => {
     render(React.createElement(OpenAiTranslationTrial));

@@ -22,6 +22,7 @@ The requested goal is live Korean worship audio translated into English audio, u
 - Fix the model and English target on the server; do not accept arbitrary upstream endpoints, models, prompts or target languages. Add bounded request throttling, safe provider errors, no-store headers and a status query that returns presence metadata only.
 - Do not persist source audio, generated audio, captions, client credentials or provider responses in website DB, file storage, localStorage or Git. OpenAI's own processing/retention policies apply; do not claim end-to-end zero retention.
 - Trial does not change DeepInfra, Discord controls, preferences, transcript data, bot state, hosting or production data. Actual microphone permission and bilingual listener verification must be performed by the operator.
+- Connection failures must identify the failed setup step and, when available, HTTP status and an allowlisted provider code. Distinguish exhausted API credits/quota from temporary rate limiting and browser/microphone/network failures. Never display raw provider error text, token, SDP or audio. Billing purchase/auto-reload choices remain with the user; do not automatically retry or silently change providers.
 
 ## Acceptance
 

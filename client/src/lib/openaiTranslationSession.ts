@@ -5,15 +5,121 @@ export type TranslationCredential = {
   targetLanguage: string;
   pilotMaxSeconds: number;
 };
+export type TrialStage =
+  | "browser_check"
+  | "microphone"
+  | "credential"
+  | "peer_setup"
+  | "offer"
+  | "local_description"
+  | "sdp_exchange"
+  | "remote_description"
+  | "connecting";
+const SAFE_PROVIDER_CODES = new Set([
+  "credit_balance_exhausted",
+  "insufficient_quota",
+  "billing_hard_limit_reached",
+  "rate_limit_exceeded",
+  "invalid_api_key",
+  "invalid_client_secret",
+  "invalid_ephemeral_key",
+  "session_expired",
+  "model_not_found",
+  "permission_denied",
+]);
+type TrialDiagnostic = {
+  stage: TrialStage;
+  httpStatus?: number;
+  code?: string;
+};
 export type TrialState = {
   phase: "idle" | "starting" | "live" | "stopped" | "error";
   message: string;
   elapsedSeconds: number;
+  diagnostic?: TrialDiagnostic;
 };
 const MODEL = "gpt-realtime-translate";
 const CALLS_URL = "https://api.openai.com/v1/realtime/translations/calls";
 export const PILOT_MAX_SECONDS = 120;
 const CAPTION_LIMIT = 6000;
+
+class SafeHandshakeError extends Error {
+  constructor(
+    message: string,
+    readonly httpStatus: number,
+    readonly code?: string
+  ) {
+    super(message);
+  }
+}
+
+/** Read only bounded failure JSON; never display or log provider message/body. */
+async function handshakeError(response: Response): Promise<SafeHandshakeError> {
+  let code: string | undefined;
+  const reader = response.body?.getReader();
+  if (reader) {
+    try {
+      const parts: Uint8Array[] = [];
+      let length = 0;
+      while (true) {
+        const next = await reader.read();
+        if (next.done) break;
+        length += next.value.byteLength;
+        if (length > 16_384) {
+          await reader.cancel();
+          break;
+        }
+        parts.push(next.value);
+      }
+      if (length <= 16_384) {
+        const bytes = new Uint8Array(length);
+        let offset = 0;
+        for (const part of parts) {
+          bytes.set(part, offset);
+          offset += part.length;
+        }
+        const data: unknown = JSON.parse(new TextDecoder().decode(bytes));
+        if (
+          data &&
+          typeof data === "object" &&
+          "error" in data &&
+          data.error &&
+          typeof data.error === "object"
+        ) {
+          const error = data.error as Record<string, unknown>;
+          for (const field of ["code", "type"] as const) {
+            const value = field in error ? error[field] : undefined;
+            if (typeof value === "string" && SAFE_PROVIDER_CODES.has(value)) {
+              code = value;
+              break;
+            }
+          }
+        }
+      }
+    } catch {
+      /* HTTP status remains useful when the body is malformed or interrupted. */
+    } finally {
+      reader.releaseLock();
+    }
+  }
+  const message =
+    code === "credit_balance_exhausted"
+      ? "OpenAI API credits are exhausted. Add credits in OpenAI Billing for the organization owning this API key, wait a few minutes, then start again."
+      : code === "insufficient_quota" || code === "billing_hard_limit_reached"
+        ? "OpenAI API quota or an enforced spending limit blocked this trial. Check API billing, available credits and usage limits before starting again."
+        : code === "rate_limit_exceeded"
+          ? "OpenAI rate-limited the speech connection. Wait before starting again; check API limits if it continues."
+          : response.status === 429
+            ? "OpenAI limited the speech connection (HTTP 429). Check API billing and rate limits before starting again."
+            : response.status === 401
+              ? "OpenAI rejected the short-lived speech credential. Start a new trial; if it repeats, check project API access."
+              : response.status === 403 || response.status === 404
+                ? "OpenAI refused this speech connection. Check gpt-realtime-translate access for the API project."
+                : response.status === 400 || response.status === 422
+                  ? "OpenAI rejected the browser audio handshake. Update your browser and try again; if it continues, report these connection details."
+                  : "OpenAI could not establish this speech connection. Try again later and report these connection details if it continues.";
+  return new SafeHandshakeError(message, response.status, code);
+}
 
 const SAFE_SESSION_ERRORS = new Set([
   "OpenAI API key is not configured. Add GRACEWAY_OPENAI_API_KEY through the project secret settings.",
@@ -35,7 +141,8 @@ function stopTracks(stream: MediaStream | null) {
     track.stop();
   });
 }
-function mediaError(error: unknown) {
+function mediaError(error: unknown, stage: TrialStage) {
+  if (error instanceof SafeHandshakeError) return error.message;
   const message =
     error && typeof error === "object" && "message" in error
       ? error.message
@@ -44,11 +151,23 @@ function mediaError(error: unknown) {
     return message;
   const name =
     error && typeof error === "object" && "name" in error ? error.name : "";
+  if (stage === "browser_check")
+    return "This browser cannot open a secure microphone/WebRTC trial. Use a modern browser over HTTPS in its own tab.";
+  if (stage === "credential")
+    return "The administrator session could not create an OpenAI speech credential. Reload, sign in again if needed, and check API configuration.";
+  if (stage === "sdp_exchange")
+    return "The browser could not reach OpenAI for the speech connection. Check your network, VPN/firewall and browser extensions, then start again.";
+  if (stage === "remote_description")
+    return "The browser could not accept OpenAI's audio connection. Update your browser or try another modern browser, then start again.";
+  if (stage !== "microphone")
+    return "The browser could not prepare its WebRTC audio connection. Update your browser and try again.";
   return name === "NotAllowedError" || name === "SecurityError"
     ? "Microphone access was denied. Allow microphone access in your browser and start again."
     : name === "NotFoundError" || name === "OverconstrainedError"
       ? "The selected microphone is unavailable. Select another input and start again."
-      : "The live translation connection failed. Check microphone access, OpenAI billing and your network, then start again.";
+      : name === "NotReadableError"
+        ? "The microphone could not be opened. Close other apps using it or choose another input, then start again."
+        : "Microphone capture failed. Check the selected input and browser permissions, then start again.";
 }
 
 /** Browser-only media lifetime. No recording, storage, automatic retry or Discord calls. */
@@ -153,12 +272,15 @@ export class OpenaiTranslationSession {
           "The two-minute trial limit was reached. Start again only when ready."
         );
     }, PILOT_MAX_SECONDS * 1000);
+    let stage: TrialStage = "browser_check";
     this.deadline = setTimeout(() => {
-      if (this.current(id))
+      if (this.current(id)) {
+        this.state.diagnostic = { stage };
         this.finish(
           "error",
           "Connection timed out. Microphone and pending requests were stopped. Start again when ready."
         );
+      }
     }, 20_000);
     try {
       if (
@@ -168,6 +290,7 @@ export class OpenaiTranslationSession {
       ) {
         throw new Error("unsupported");
       }
+      stage = "microphone";
       const input = await navigator.mediaDevices.getUserMedia({
         audio: {
           ...(deviceId ? { deviceId: { exact: deviceId } } : {}),
@@ -195,6 +318,7 @@ export class OpenaiTranslationSession {
         "starting",
         "Creating a short-lived OpenAI translation connection…"
       );
+      stage = "credential";
       const credential = await this.callbacks.createSession();
       if (!this.current(id)) return;
       if (
@@ -209,6 +333,7 @@ export class OpenaiTranslationSession {
         );
         return;
       }
+      stage = "peer_setup";
       const peer = new RTCPeerConnection();
       this.peer = peer;
       peer.onconnectionstatechange = () => {
@@ -283,10 +408,14 @@ export class OpenaiTranslationSession {
             "The translation event channel closed. Start again when ready."
           );
       };
+      stage = "offer";
       const offer = await peer.createOffer();
       if (!this.current(id)) return;
+      stage = "local_description";
       await peer.setLocalDescription(offer);
       if (!this.current(id)) return;
+      stage = "sdp_exchange";
+      this.publish("starting", "Connecting browser audio to OpenAI…");
       const response = await fetch(CALLS_URL, {
         method: "POST",
         headers: {
@@ -302,17 +431,26 @@ export class OpenaiTranslationSession {
         return;
       }
       if (!response.ok) {
-        await response.body?.cancel();
-        throw new Error("negotiation");
+        throw await handshakeError(response);
       }
       const answer = await response.text();
       if (!this.current(id)) return;
+      stage = "remote_description";
       if (answer.length > 100_000 || !answer.startsWith("v=0"))
         throw new Error("invalid SDP");
       await peer.setRemoteDescription({ type: "answer", sdp: answer });
+      stage = "connecting";
       // 'live' is based on actual peer connectivity, not token or SDP success.
     } catch (error) {
-      if (this.current(id)) this.finish("error", mediaError(error));
+      if (this.current(id)) {
+        this.state.diagnostic = {
+          stage,
+          ...(error instanceof SafeHandshakeError
+            ? { httpStatus: error.httpStatus, code: error.code }
+            : {}),
+        };
+        this.finish("error", mediaError(error, stage));
+      }
     }
   }
 }

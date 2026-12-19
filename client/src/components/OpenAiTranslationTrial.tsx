@@ -4,6 +4,7 @@ import {
   OpenaiTranslationSession,
   PILOT_MAX_SECONDS,
   type TrialState,
+  type TrialStage,
 } from "@/lib/openaiTranslationSession";
 import { Button } from "@/components/ui/button";
 import {
@@ -21,6 +22,18 @@ import {
   Square,
   Volume2,
 } from "lucide-react";
+
+const STAGE_LABELS: Record<TrialStage, string> = {
+  browser_check: "Browser support",
+  microphone: "Microphone access",
+  credential: "OpenAI credential creation",
+  peer_setup: "Browser audio setup",
+  offer: "WebRTC offer creation",
+  local_description: "Browser audio negotiation",
+  sdp_exchange: "OpenAI speech handshake",
+  remote_description: "OpenAI audio answer",
+  connecting: "WebRTC connectivity",
+};
 
 export default function OpenAiTranslationTrial() {
   const status = trpc.openaiTranslation.status.useQuery(undefined, {
@@ -264,6 +277,39 @@ export default function OpenAiTranslationTrial() {
           <strong className="capitalize">{state.phase}</strong> ·{" "}
           {state.message}
         </div>
+        {state.phase === "error" && state.diagnostic && (
+          <div
+            aria-label="Translation connection details"
+            className="rounded-lg border border-red-100 bg-red-50 p-3 text-sm text-red-900"
+          >
+            <p className="break-words">
+              Failed step: {STAGE_LABELS[state.diagnostic.stage]}
+              {state.diagnostic.httpStatus
+                ? ` · HTTP ${state.diagnostic.httpStatus}`
+                : ""}
+              {state.diagnostic.code ? ` · ${state.diagnostic.code}` : ""}
+            </p>
+            {[
+              "credit_balance_exhausted",
+              "insufficient_quota",
+              "billing_hard_limit_reached",
+            ].includes(state.diagnostic.code ?? "") && (
+              <p className="mt-2">
+                <a
+                  href="https://platform.openai.com/account/billing"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="font-semibold underline underline-offset-2"
+                >
+                  Open OpenAI API billing
+                </a>{" "}
+                for the organization that owns your API key. Buying credits is
+                your choice; this website does not make purchases or enable
+                auto-recharge.
+              </p>
+            )}
+          </div>
+        )}
         <section
           className="min-w-0 rounded-lg border border-[#DCE4E7] p-4"
           aria-label="English translation captions"

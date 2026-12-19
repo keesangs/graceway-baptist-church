@@ -16,6 +16,12 @@
 
 The restored workspace lacked Dockerfile/deploy configuration; the update restores the existing production entrypoint with pinned Node/pnpm, audio tools and an unauthenticated readiness path. Runtime public configuration is explicitly allowlisted for login/maps/analytics, never server keys. Existing domains and Reserved hosting are preserved. Details and operation: [OpenAI trial runbook](operations/openai-live-translation.md), root `requirements.md` and `architecture.md`.
 
+### Connection diagnosis — December 19, 2026
+
+The reported generic connection failure was reproduced once with a synthetic/silent browser probe: credential creation HTTP200, followed by speech handshake HTTP429 with `credit_balance_exhausted` / `insufficient_quota`. Available API credits in the organization owning this key are exhausted; a microphone, CORS or official endpoint mismatch is not established. No actual microphone/user speech, token, SDP or raw provider error was saved.
+
+The follow-up retains only safe setup-stage/HTTP/allowlisted-code diagnostics, caps failure-body parsing at16KiB, adds actionable credit/quota/rate-limit/credential/network messages and a user-controlled API billing link. TypeScript,89 files/527 tests and production build passed; synthetic desktop/mobile diagnostics reviewed. The user must fund [that organization's API balance](https://platform.openai.com/account/billing), review auto-reload, allow a few minutes for update and explicitly retry. No purchase, key replacement, bot operation or DB setting write was performed. Actual microphone/WebRTC success and Korean-to-English listening remain unverified until credits are available; checkpoint/auto-publish submission is separate from live deployment and acceptance.
+
 ## 최근 변경과 확정 기준
 
 | 변경 | 마지막 코드 기준 | 유지할 동작 |

@@ -29,6 +29,12 @@ Input audio travels directly from browser to OpenAI over WebRTC. The website doe
 
 Missing project key disables Start with configuration guidance. Rejected keys, unavailable model access, quota/rate limits and timed-out token requests have safe, actionable messages. Unknown provider errors are never reflected verbatim. Permission refusal closes the trial without requesting a token. Stop while permission/token/SDP is pending invalidates late results and closes any late microphone stream.
 
+**December 19, 2026 diagnosis:** a single bounded synthetic/silent browser probe received HTTP200 when creating the credential, then HTTP429 at the OpenAI speech handshake with `credit_balance_exhausted` / `insufficient_quota`. The organization owning the API key had no available prepaid credits for this request. No real microphone, user speech, token, SDP or raw provider message was saved. This is a billing rejection before connection, not a proven microphone or endpoint failure.
+
+The panel now reports the failed setup step, HTTP status and only allowlisted provider codes. It distinguishes exhausted credits, quota/spending limits, temporary rate limits, rejected credentials, invalid audio handshakes and browser/network failures. Failure JSON is capped at16KiB; arbitrary provider text never appears in diagnostics. Stop and failure still close input/peer/channel and never retry automatically.
+
+To resolve exhausted credits, open [OpenAI API billing](https://platform.openai.com/account/billing) for the organization that owns this key and select **Buy credits** or **Add to credit balance**. Review the amount and auto-reload choice yourself; this website does not purchase credits or enable auto-recharge. The [official prepaid billing guide](https://help.openai.com/en/articles/8264778-what-is-prepaid-billing) states that balance updates can take a few minutes. Once the balance is available, start a new trial explicitly. Do not replace a working key merely because credits are exhausted.
+
 If a network or provider session ends, there is no automatic retry. Correct the input, permissions, billing or network, then start explicitly when ready. Do not use Discord Start/Stop/Retry to troubleshoot this browser-only trial.
 
 ## Implementation and validation

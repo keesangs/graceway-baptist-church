@@ -109,6 +109,136 @@ describe("browser-only live translation lifetime", () => {
     );
     expect(states.at(-1)?.phase).toBe("live");
   });
+  it("identifies exhausted API credits at the SDP step and closes resources without retry", async () => {
+    fetcher.mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          error: {
+            code: "credit_balance_exhausted",
+            type: "insufficient_quota",
+            message: "private-token-and-source-text",
+          },
+        }),
+        { status: 429 }
+      )
+    );
+    await trial.start();
+    expect(states.at(-1)?.phase).toBe("error");
+    expect(states.at(-1)?.message).toContain("API credits are exhausted");
+    expect(states.at(-1)?.diagnostic).toEqual({
+      stage: "sdp_exchange",
+      httpStatus: 429,
+      code: "credit_balance_exhausted",
+    });
+    expect(JSON.stringify(states)).not.toContain("private-token");
+    expect(peers[0].setRemoteDescription).not.toHaveBeenCalled();
+    expect(peers[0].close).toHaveBeenCalled();
+    expect(input.track.stop).toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+  for (const status of [400, 401, 403, 404, 422, 429, 500])
+    it(`retains safe HTTP ${status} diagnostics without exposing unknown codes/messages`, async () => {
+      fetcher.mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            error: {
+              code: "private-token-code",
+              message: "private-token-and-text",
+            },
+          }),
+          { status }
+        )
+      );
+      await trial.start();
+      expect(states.at(-1)?.diagnostic).toEqual({
+        stage: "sdp_exchange",
+        httpStatus: status,
+        code: undefined,
+      });
+      expect(JSON.stringify(states)).not.toContain("private-token");
+      expect(input.track.stop).toHaveBeenCalled();
+    });
+  it("distinguishes quota from temporary rate limiting and bounds malformed failure bodies", async () => {
+    fetcher.mockResolvedValueOnce(
+      new Response(JSON.stringify({ error: { type: "insufficient_quota" } }), {
+        status: 429,
+      })
+    );
+    await trial.start();
+    expect(states.at(-1)?.message).toContain("enforced spending limit");
+    fetcher.mockResolvedValueOnce(
+      new Response("private-text".repeat(10_000), { status: 429 })
+    );
+    await trial.start();
+    expect(states.at(-1)?.message).toContain("API billing and rate limits");
+    fetcher.mockResolvedValueOnce(
+      new Response(JSON.stringify({ error: { code: "rate_limit_exceeded" } }), {
+        status: 429,
+      })
+    );
+    await trial.start();
+    expect(states.at(-1)?.message).toContain("rate-limited");
+    expect(JSON.stringify(states)).not.toContain("private-text");
+  });
+  it("identifies browser-to-OpenAI network failure without reporting it as microphone or billing failure", async () => {
+    fetcher.mockRejectedValue(new TypeError("private-token network failure"));
+    await trial.start();
+    expect(states.at(-1)?.message).toContain("could not reach OpenAI");
+    expect(states.at(-1)?.diagnostic?.stage).toBe("sdp_exchange");
+    expect(JSON.stringify(states)).not.toContain("private-token");
+  });
+  it("identifies a rejected remote answer and a non-connected peer timeout", async () => {
+    fetcher.mockImplementationOnce(async () => {
+      peers[0].setRemoteDescription.mockRejectedValue(
+        new DOMException("private-SDP", "InvalidAccessError")
+      );
+      return new Response("v=0\r\n");
+    });
+    await trial.start();
+    expect(states.at(-1)?.diagnostic?.stage).toBe("remote_description");
+    expect(states.at(-1)?.message).toContain("could not accept");
+    fetcher.mockImplementationOnce(async () => {
+      peers.at(-1)!.setRemoteDescription.mockResolvedValue(undefined);
+      return new Response("v=0\r\n");
+    });
+    await trial.start();
+    expect(states.at(-1)?.phase).toBe("starting");
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(states.at(-1)?.diagnostic?.stage).toBe("connecting");
+    expect(states.at(-1)?.message).toContain("timed out");
+    expect(JSON.stringify(states)).not.toContain("private-SDP");
+  });
+  it("does not restore a stopped session when a failed SDP body arrives late", async () => {
+    const waiting = deferred<ReadableStreamReadResult<Uint8Array>>();
+    const reader = {
+      read: vi
+        .fn()
+        .mockReturnValueOnce(waiting.promise)
+        .mockResolvedValue({ done: true }),
+      cancel: vi.fn(),
+      releaseLock: vi.fn(),
+    };
+    fetcher.mockResolvedValue({
+      ok: false,
+      status: 429,
+      body: { getReader: () => reader },
+    });
+    const starting = trial.start();
+    await flush();
+    trial.stop();
+    waiting.resolve({
+      done: false,
+      value: new TextEncoder().encode(
+        JSON.stringify({ error: { code: "credit_balance_exhausted" } })
+      ),
+    });
+    await starting;
+    expect(states.at(-1)?.phase).toBe("stopped");
+    expect(states.at(-1)?.diagnostic).toBeUndefined();
+    expect(reader.releaseLock).toHaveBeenCalled();
+    expect(input.track.stop).toHaveBeenCalled();
+  });
   it("prevents duplicate starts and does not create a token when microphone permission is denied", async () => {
     getUserMedia.mockRejectedValue(
       new DOMException("denied", "NotAllowedError")
