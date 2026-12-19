@@ -273,18 +273,15 @@ export default function OpenAiTranslationTrial() {
           });
       },
     });
+    // Switching tabs/minimizing is not an operator Stop. Keep the existing
+    // bounded media session alive; actual page exit still ends both paths.
     const stopOnLeave = () =>
-      stopAll("Trial stopped because this page is no longer active.");
-    const stopOnHidden = () => {
-      if (document.visibilityState === "hidden") stopOnLeave();
-    };
+      stopAll("Trial stopped because this page was closed or navigated away.");
     window.addEventListener("pagehide", stopOnLeave);
-    document.addEventListener("visibilitychange", stopOnHidden);
     return () => {
       disposed = true;
       startGeneration.current += 1;
       window.removeEventListener("pagehide", stopOnLeave);
-      document.removeEventListener("visibilitychange", stopOnHidden);
       relay.current?.dispose();
       relay.current = null;
       controller.current?.dispose();
@@ -322,7 +319,10 @@ export default function OpenAiTranslationTrial() {
           <p className="mt-2">
             Use headphones and select the microphone or USB sound-mixer input
             carrying Korean speech. The source language is detected
-            automatically. Switching tabs or leaving this page stops the trial.
+            automatically. Switching tabs does not stop this trial. Use Stop
+            translation when finished; closing or navigating away from this page
+            stops it. Keep this device awake: browser/OS suspension can
+            interrupt background audio.
           </p>
         </div>
         <label

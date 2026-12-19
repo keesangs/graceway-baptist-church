@@ -2,6 +2,7 @@
 import React from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -10,6 +11,10 @@ import {
 } from "@testing-library/react";
 import OpenAiTranslationTrial from "../client/src/components/OpenAiTranslationTrial";
 
+const originalVisibility = Object.getOwnPropertyDescriptor(
+  document,
+  "visibilityState"
+);
 const mocks = vi.hoisted(() => ({
   configured: true,
   mutateAsync: vi.fn(),
@@ -113,11 +118,21 @@ beforeEach(() => {
   play = vi
     .spyOn(HTMLMediaElement.prototype, "play")
     .mockResolvedValue(undefined);
+  Object.defineProperty(document, "visibilityState", {
+    configurable: true,
+    value: "visible",
+  });
 });
 afterEach(() => {
+  vi.useRealTimers();
   cleanup();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+  if (originalVisibility)
+    Object.defineProperty(document, "visibilityState", originalVisibility);
+  else
+    delete (document as unknown as { visibilityState?: string })
+      .visibilityState;
   delete (navigator as unknown as { mediaDevices?: unknown }).mediaDevices;
 });
 async function start() {
@@ -240,21 +255,97 @@ describe("OpenAI trial panel", () => {
     );
     expect(document.querySelector("script")).toBeNull();
   });
-  it("stops on hidden tab and page exit without restarting on visibility return", async () => {
+  it("keeps a live trial on tab hide/return without a second request, then honors Stop", async () => {
     render(React.createElement(OpenAiTranslationTrial));
     await start();
+    expect(screen.getByText(/Switching tabs does not stop/)).toBeTruthy();
     Object.defineProperty(document, "visibilityState", {
       configurable: true,
       value: "hidden",
     });
     fireEvent(document, new Event("visibilitychange"));
-    expect(track.stop).toHaveBeenCalled();
+    expect(track.stop).not.toHaveBeenCalled();
+    expect(peer.close).not.toHaveBeenCalled();
+    expect(screen.getByRole("status").textContent).toContain("live");
     Object.defineProperty(document, "visibilityState", {
       configurable: true,
       value: "visible",
     });
     fireEvent(document, new Event("visibilitychange"));
+    expect(media).toHaveBeenCalledTimes(1);
+    expect(mocks.mutateAsync).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: "Stop translation" }));
+    expect(track.stop).toHaveBeenCalledTimes(1);
+    expect(peer.close).toHaveBeenCalledTimes(1);
+  });
+  it("stops on actual page exit and does not restart on page/visibility return", async () => {
+    render(React.createElement(OpenAiTranslationTrial));
+    await start();
     fireEvent(window, new Event("pagehide"));
+    expect(track.stop).toHaveBeenCalledTimes(1);
+    expect(peer.close).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("status").textContent).toContain(
+      "closed or navigated away"
+    );
+    fireEvent(window, new Event("pageshow"));
+    fireEvent(document, new Event("visibilitychange"));
+    expect(screen.getByRole("status").textContent).toContain("stopped");
+    expect(mocks.mutateAsync).toHaveBeenCalledTimes(1);
+  });
+  it("permits a pending credential to finish while hidden without opening another session", async () => {
+    let resolve!: (credential: unknown) => void;
+    mocks.mutateAsync.mockReturnValue(new Promise(r => (resolve = r)));
+    render(React.createElement(OpenAiTranslationTrial));
+    fireEvent.click(screen.getByRole("checkbox"));
+    fireEvent.click(
+      screen.getByRole("button", { name: "Start translation trial" })
+    );
+    await waitFor(() => expect(mocks.mutateAsync).toHaveBeenCalledTimes(1));
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      value: "hidden",
+    });
+    fireEvent(document, new Event("visibilitychange"));
+    expect(track.stop).not.toHaveBeenCalled();
+    await act(async () =>
+      resolve({
+        clientSecret: "ek_synthetic",
+        expiresAt: Date.now() / 1000 + 60,
+        model: "gpt-realtime-translate",
+        targetLanguage: "en",
+        pilotMaxSeconds: 120,
+      })
+    );
+    await waitFor(() =>
+      expect(screen.getByRole("status").textContent).toContain("live")
+    );
+    expect(media).toHaveBeenCalledTimes(1);
+    expect(mocks.mutateAsync).toHaveBeenCalledTimes(1);
+    expect(track.stop).not.toHaveBeenCalled();
+  });
+  it("still enforces the two-minute cap when hidden without automatic restart", async () => {
+    vi.useFakeTimers();
+    render(React.createElement(OpenAiTranslationTrial));
+    await act(async () => {
+      fireEvent.click(screen.getByRole("checkbox"));
+      fireEvent.click(
+        screen.getByRole("button", { name: "Start translation trial" })
+      );
+    });
+    expect(screen.getByRole("status").textContent).toContain("live");
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      value: "hidden",
+    });
+    fireEvent(document, new Event("visibilitychange"));
+    expect(track.stop).not.toHaveBeenCalled();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(120_000);
+    });
+    expect(screen.getByRole("status").textContent).toContain("stopped");
+    expect(track.stop).toHaveBeenCalledTimes(1);
+    expect(peer.close).toHaveBeenCalledTimes(1);
+    fireEvent(document, new Event("visibilitychange"));
     expect(mocks.mutateAsync).toHaveBeenCalledTimes(1);
   });
   it("stops on unmount and never leaves media running", async () => {
@@ -263,6 +354,39 @@ describe("OpenAI trial panel", () => {
     view.unmount();
     expect(track.stop).toHaveBeenCalled();
     expect(peer.close).toHaveBeenCalled();
+  });
+  it("still times out a hidden non-connected trial without restarting on return", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(Peer.prototype, "setRemoteDescription").mockResolvedValue(
+      undefined
+    );
+    render(React.createElement(OpenAiTranslationTrial));
+    await act(async () => {
+      fireEvent.click(screen.getByRole("checkbox"));
+      fireEvent.click(
+        screen.getByRole("button", { name: "Start translation trial" })
+      );
+    });
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      value: "hidden",
+    });
+    fireEvent(document, new Event("visibilitychange"));
+    expect(track.stop).not.toHaveBeenCalled();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(20_000);
+    });
+    expect(screen.getByRole("alert").textContent).toContain(
+      "Connection timed out"
+    );
+    expect(track.stop).toHaveBeenCalledTimes(1);
+    expect(peer.close).toHaveBeenCalledTimes(1);
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      value: "visible",
+    });
+    fireEvent(document, new Event("visibilitychange"));
+    expect(mocks.mutateAsync).toHaveBeenCalledTimes(1);
   });
   it("clearly blocks Start when the project key or browser support is unavailable", async () => {
     mocks.configured = false;

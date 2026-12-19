@@ -9,6 +9,10 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
+const originalVisibility = Object.getOwnPropertyDescriptor(
+  document,
+  "visibilityState"
+);
 const mocks = vi.hoisted(() => ({
   begin: vi.fn(),
   append: vi.fn(),
@@ -115,11 +119,21 @@ beforeEach(() => {
   });
   vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
   vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined);
+  Object.defineProperty(document, "visibilityState", {
+    configurable: true,
+    value: "visible",
+  });
 });
 afterEach(() => {
+  vi.useRealTimers();
   cleanup();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+  if (originalVisibility)
+    Object.defineProperty(document, "visibilityState", originalVisibility);
+  else
+    delete (document as unknown as { visibilityState?: string })
+      .visibilityState;
 });
 function choose() {
   fireEvent.change(screen.getByLabelText("Translation output"), {
@@ -237,4 +251,142 @@ it("uses the grouped mutation and distinguishes browser pending upload from serv
   expect(timing.textContent).toContain("Browser pending upload: 1200ms");
   expect(timing.textContent).toContain("upload round trip: 300ms");
   expect(timing.textContent).toContain("Last request: 2 audio chunks");
+});
+
+it("keeps Discord reservation and remote English attachment while hidden without restarting", async () => {
+  render(React.createElement(OpenAiTranslationTrial));
+  choose();
+  await waitFor(() =>
+    expect(screen.getByRole("status").textContent).toContain("OpenAI connected")
+  );
+  const closes = mocks.close.mock.calls.length;
+  Object.defineProperty(document, "visibilityState", {
+    configurable: true,
+    value: "hidden",
+  });
+  fireEvent(document, new Event("visibilitychange"));
+  const english = { getTracks: () => [] };
+  act(() => peer.ontrack?.({ track: {}, streams: [english] }));
+  await waitFor(() => expect(mocks.attach).toHaveBeenCalledWith(english));
+  await mocks.callbacks.appendBatches("synthetic-id", [
+    { sequence: 0, pcmBase64: "synthetic-pcm" },
+  ]);
+  expect(mocks.appendBatches).toHaveBeenCalledTimes(1);
+  expect(mocks.close).toHaveBeenCalledTimes(closes);
+  expect(track.stop).not.toHaveBeenCalled();
+  expect(peer.close).not.toHaveBeenCalled();
+  Object.defineProperty(document, "visibilityState", {
+    configurable: true,
+    value: "visible",
+  });
+  fireEvent(document, new Event("visibilitychange"));
+  expect(mocks.begin).toHaveBeenCalledTimes(1);
+  expect(mocks.token).toHaveBeenCalledTimes(1);
+  expect(mic).toHaveBeenCalledTimes(1);
+  fireEvent.click(screen.getByRole("button", { name: "Stop translation" }));
+  expect(track.stop).toHaveBeenCalledTimes(1);
+  expect(peer.close).toHaveBeenCalledTimes(1);
+  expect(mocks.close.mock.calls.length).toBeGreaterThan(closes);
+});
+
+it("does not cancel a pending Discord reservation just because the tab hides", async () => {
+  let resolve!: () => void;
+  mocks.begin.mockReturnValue(new Promise<void>(r => (resolve = r)));
+  render(React.createElement(OpenAiTranslationTrial));
+  choose();
+  await waitFor(() => expect(mocks.begin).toHaveBeenCalledTimes(1));
+  const closes = mocks.close.mock.calls.length;
+  Object.defineProperty(document, "visibilityState", {
+    configurable: true,
+    value: "hidden",
+  });
+  fireEvent(document, new Event("visibilitychange"));
+  expect(mocks.close).toHaveBeenCalledTimes(closes);
+  await act(async () => resolve());
+  await waitFor(() =>
+    expect(screen.getByRole("status").textContent).toContain("OpenAI connected")
+  );
+  expect(mocks.begin).toHaveBeenCalledTimes(1);
+  expect(mocks.token).toHaveBeenCalledTimes(1);
+  expect(mic).toHaveBeenCalledTimes(1);
+  expect(track.stop).not.toHaveBeenCalled();
+});
+
+it.each(["pagehide", "unmount"])(
+  "releases Discord and browser media on actual %s",
+  async reason => {
+    const view = render(React.createElement(OpenAiTranslationTrial));
+    choose();
+    await waitFor(() =>
+      expect(screen.getByRole("status").textContent).toContain(
+        "OpenAI connected"
+      )
+    );
+    const closes = mocks.close.mock.calls.length;
+    if (reason === "pagehide") fireEvent(window, new Event("pagehide"));
+    else view.unmount();
+    expect(track.stop).toHaveBeenCalledTimes(1);
+    expect(peer.close).toHaveBeenCalledTimes(1);
+    if (reason === "pagehide") {
+      expect(mocks.close.mock.calls.length).toBeGreaterThan(closes);
+      fireEvent(window, new Event("pageshow"));
+      fireEvent(document, new Event("visibilitychange"));
+      expect(screen.getByRole("status").textContent).toContain("stopped");
+    } else expect(mocks.dispose).toHaveBeenCalledTimes(1);
+    expect(mocks.begin).toHaveBeenCalledTimes(1);
+    expect(mocks.token).toHaveBeenCalledTimes(1);
+  }
+);
+
+it("ends hidden Discord translation at the existing two-minute cap without reconnecting", async () => {
+  vi.useFakeTimers();
+  render(React.createElement(OpenAiTranslationTrial));
+  await act(async () => choose());
+  expect(screen.getByRole("status").textContent).toContain("OpenAI connected");
+  const closes = mocks.close.mock.calls.length;
+  Object.defineProperty(document, "visibilityState", {
+    configurable: true,
+    value: "hidden",
+  });
+  fireEvent(document, new Event("visibilitychange"));
+  expect(mocks.close).toHaveBeenCalledTimes(closes);
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(120_000);
+  });
+  expect(screen.getByRole("status").textContent).toContain("stopped");
+  expect(track.stop).toHaveBeenCalledTimes(1);
+  expect(peer.close).toHaveBeenCalledTimes(1);
+  expect(mocks.close.mock.calls.length).toBeGreaterThan(closes);
+  expect(mocks.begin).toHaveBeenCalledTimes(1);
+  expect(mocks.token).toHaveBeenCalledTimes(1);
+});
+
+it("releases the hidden Discord reservation after the unchanged connection deadline", async () => {
+  vi.useFakeTimers();
+  vi.spyOn(Peer.prototype, "setRemoteDescription").mockResolvedValue(undefined);
+  render(React.createElement(OpenAiTranslationTrial));
+  await act(async () => choose());
+  const closes = mocks.close.mock.calls.length;
+  Object.defineProperty(document, "visibilityState", {
+    configurable: true,
+    value: "hidden",
+  });
+  fireEvent(document, new Event("visibilitychange"));
+  expect(mocks.close).toHaveBeenCalledTimes(closes);
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(20_000);
+  });
+  expect(screen.getByRole("alert").textContent).toContain(
+    "Connection timed out"
+  );
+  expect(track.stop).toHaveBeenCalledTimes(1);
+  expect(peer.close).toHaveBeenCalledTimes(1);
+  expect(mocks.close.mock.calls.length).toBeGreaterThan(closes);
+  Object.defineProperty(document, "visibilityState", {
+    configurable: true,
+    value: "visible",
+  });
+  fireEvent(document, new Event("visibilitychange"));
+  expect(mocks.begin).toHaveBeenCalledTimes(1);
+  expect(mocks.token).toHaveBeenCalledTimes(1);
 });
