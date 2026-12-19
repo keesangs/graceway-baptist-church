@@ -106,6 +106,15 @@ export default function OpenAiTranslationTrial() {
   const [hasAudio, setHasAudio] = useState(false);
   const [supported, setSupported] = useState(false);
   const busy = starting || state.phase === "starting" || state.phase === "live";
+  const configurationAuthLost =
+    status.error?.data?.code === "FORBIDDEN" ||
+    status.error?.data?.code === "UNAUTHORIZED";
+  useEffect(() => {
+    if (configurationAuthLost && busy)
+      stopAll(
+        "Translation stopped because administrator access could not be verified."
+      );
+  }, [configurationAuthLost, busy]);
   const serverRelay = trpc.openaiTranslation.relayStatus.useQuery(undefined, {
     enabled: broadcast && busy,
     refetchInterval: 1000,
@@ -119,7 +128,9 @@ export default function OpenAiTranslationTrial() {
         ["error", "stopped"].includes(serverRelay.data.phase))
     ) {
       setRelayFailure(
-        "Discord broadcast ended. Check the existing bot and start a new trial explicitly."
+        serverRelay.error
+          ? "Could not verify Discord relay status. Translation stopped safely; check the connection and start a new trial explicitly."
+          : "Discord broadcast ended. Check the existing bot and start a new trial explicitly."
       );
       stopAll("Translation stopped because Discord broadcast ended.");
     }
@@ -139,7 +150,13 @@ export default function OpenAiTranslationTrial() {
     controller.current?.stop(message);
   }
   async function startTrial() {
-    if (startGuard.current || busy || !consent || !status.data?.configured)
+    if (
+      startGuard.current ||
+      busy ||
+      !consent ||
+      status.error ||
+      !status.data?.configured
+    )
       return;
     startGuard.current = true;
     setStarting(true);
@@ -424,8 +441,17 @@ export default function OpenAiTranslationTrial() {
         )}
         {status.error && (
           <p role="alert" className="text-sm text-red-800">
-            Could not read OpenAI configuration. Reload this page or sign in
-            with an administrator account.
+            {configurationAuthLost
+              ? "Administrator access could not be verified. Sign in with an administrator account, then refresh configuration."
+              : "Could not refresh the website’s OpenAI configuration status. This does not by itself mean the OpenAI key or billing failed."}{" "}
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={status.isFetching}
+              onClick={() => void status.refetch()}
+            >
+              Refresh configuration
+            </Button>
           </p>
         )}
         {status.data && !status.data.configured && (
@@ -438,7 +464,11 @@ export default function OpenAiTranslationTrial() {
           <Button
             onClick={() => void startTrial()}
             disabled={
-              busy || !consent || !supported || !status.data?.configured
+              busy ||
+              !consent ||
+              !supported ||
+              !!status.error ||
+              !status.data?.configured
             }
             className="bg-[#17324D] text-white hover:bg-[#245170]"
           >
