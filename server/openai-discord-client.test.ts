@@ -2,7 +2,10 @@
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { OpenaiDiscordRelay } from "../client/src/lib/openaiDiscordRelay";
+import {
+  OpenaiDiscordRelay,
+  type RelayTransportStats,
+} from "../client/src/lib/openaiDiscordRelay";
 import type { RelaySnapshot } from "../shared/openaiDiscordRelay";
 
 function deferred<T>() {
@@ -97,6 +100,27 @@ let remote: ReturnType<typeof remoteStream>;
 const batch = () => new ArrayBuffer(38_400);
 const emit = (data: unknown = batch()) =>
   captures.at(-1)!.port.onmessage?.({ data });
+
+type UploadBatch = { sequence: number; pcmBase64: string };
+function groupedRelay() {
+  const transport: RelayTransportStats[] = [];
+  const appendBatches = vi.fn(async (id: string, batches: UploadBatch[]) =>
+    snapshot(id, "streaming", batches.at(-1)!.sequence + 1)
+  );
+  const onTransport = vi.fn((stats: RelayTransportStats) => {
+    transport.push(stats);
+  });
+  relay = new OpenaiDiscordRelay({
+    begin,
+    append,
+    appendBatches,
+    stop,
+    onState: value => states.push(value),
+    onError,
+    onTransport,
+  });
+  return { appendBatches, onTransport, transport };
+}
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -450,6 +474,624 @@ describe("direct remote English Discord audio client", () => {
     expect(append.mock.calls.map(call => call[1])).toEqual([0, 1, 2]);
     expect(states.at(-1)?.receivedBatches).toBe(3);
     expect(JSON.stringify(states)).not.toContain("private-provider");
+  });
+
+  for (const [rtt, expectedProduced, expectedRequests, expectedCompleted] of [
+    [260, 28, 21, 20],
+    [280, 23, 16, 15],
+    [300, 20, 13, 12],
+  ])
+    it(`reproduces bounded legacy overflow with 200 ms capture and ${rtt} ms HTTP RTT`, async () => {
+      let completed = 0;
+      let active = 0;
+      let maximumActive = 0;
+      append.mockImplementation((id: string, sequence: number) => {
+        active += 1;
+        maximumActive = Math.max(maximumActive, active);
+        return new Promise<RelaySnapshot>(resolve => {
+          setTimeout(() => {
+            active -= 1;
+            completed += 1;
+            resolve(snapshot(id, "streaming", sequence + 1));
+          }, rtt);
+        });
+      });
+      await relay.start();
+      await relay.attach(remote.stream);
+      let produced = 0;
+      while (onError.mock.calls.length === 0 && produced < 100) {
+        await vi.advanceTimersByTimeAsync(200);
+        emit();
+        produced += 1;
+      }
+      expect(onError).toHaveBeenCalledWith(
+        expect.stringContaining("fell behind")
+      );
+      expect(maximumActive).toBe(1);
+      expect(states.at(-1)?.phase).toBe("error");
+      expect(produced).toBe(expectedProduced);
+      expect(append).toHaveBeenCalledTimes(expectedRequests);
+      expect(completed).toBe(expectedCompleted);
+      expect(states.at(-1)?.receivedBatches).toBe(expectedCompleted);
+      console.info("legacy relay reproducer", {
+        rtt,
+        elapsedMs: produced * 200,
+        produced,
+        requests: append.mock.calls.length,
+        completed,
+        receivedBatches: states.at(-1)?.receivedBatches,
+      });
+    });
+
+  for (const rtt of [260, 280, 300, 500])
+    it(`delivers 64 ordered chunks over 12.8 seconds with grouped uploads and ${rtt} ms RTT`, async () => {
+      const { appendBatches, onTransport, transport } = groupedRelay();
+      let active = 0;
+      let maximumActive = 0;
+      let maximumWaiting = 0;
+      const received: number[] = [];
+      appendBatches.mockImplementation((id: string, batches: UploadBatch[]) => {
+        active += 1;
+        maximumActive = Math.max(maximumActive, active);
+        return new Promise<RelaySnapshot>(resolve => {
+          setTimeout(() => {
+            active -= 1;
+            received.push(...batches.map(value => value.sequence));
+            resolve(snapshot(id, "streaming", batches.at(-1)!.sequence + 1));
+          }, rtt);
+        });
+      });
+      onTransport.mockImplementation(stats => {
+        transport.push(stats);
+        // Request reports precede its callback; inspect only queue length, never PCM.
+        const run = (relay as unknown as { run: { queue: unknown[] } | null })
+          .run;
+        maximumWaiting = Math.max(maximumWaiting, run?.queue.length ?? 0);
+      });
+      await relay.start();
+      await relay.attach(remote.stream);
+      for (let index = 0; index < 64; index++) {
+        await vi.advanceTimersByTimeAsync(200);
+        emit();
+      }
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(onError).not.toHaveBeenCalled();
+      expect(maximumActive).toBe(1);
+      expect(active).toBe(0);
+      expect(maximumWaiting).toBeLessThanOrEqual(6);
+      expect(received).toEqual(Array.from({ length: 64 }, (_, index) => index));
+      expect(append).not.toHaveBeenCalled();
+      expect(
+        appendBatches.mock.calls[0][1].map(value => value.sequence)
+      ).toEqual([0]);
+      const groups = appendBatches.mock.calls.map(call => call[1]);
+      expect(groups.some(group => group.length > 1)).toBe(true);
+      expect(
+        groups.every(group => group.length >= 1 && group.length <= 3)
+      ).toBe(true);
+      expect(groups.flat().map(value => value.sequence)).toEqual(received);
+      expect(
+        groups.flat().every(value => value.pcmBase64.length === 51_200)
+      ).toBe(true);
+      expect(
+        appendBatches.mock.calls.every(
+          ([sessionId, batches]) =>
+            JSON.stringify({ sessionId, batches }).length <= 163_840
+        )
+      ).toBe(true);
+      expect(states.at(-1)?.receivedBatches).toBe(64);
+      expect(transport.at(-1)).toMatchObject({
+        pendingUploadMs: 0,
+        lastUploadRttMs: rtt,
+      });
+      expect(transport.every(stats => stats.pendingUploadMs <= 1_800)).toBe(
+        true
+      );
+      console.info("grouped relay reproducer", {
+        rtt,
+        produced: 64,
+        received: received.length,
+        requests: appendBatches.mock.calls.length,
+        maximumWaiting,
+        maximumGroup: Math.max(...groups.map(group => group.length)),
+        maximumActive,
+      });
+    });
+
+  it("uploads the first chunk immediately and drains at most three already queued chunks after each acknowledgement", async () => {
+    const { appendBatches, transport } = groupedRelay();
+    const first = deferred<RelaySnapshot>();
+    const second = deferred<RelaySnapshot>();
+    appendBatches
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(second.promise);
+    await relay.start();
+    await relay.attach(remote.stream);
+    const id = begin.mock.calls[0][0];
+    emit();
+    expect(appendBatches).toHaveBeenCalledTimes(1);
+    expect(appendBatches.mock.calls[0][1].map(value => value.sequence)).toEqual(
+      [0]
+    );
+    for (let index = 0; index < 6; index++) emit();
+    expect(appendBatches).toHaveBeenCalledTimes(1);
+    expect(transport.at(-1)?.pendingUploadMs).toBe(1_400);
+    await vi.advanceTimersByTimeAsync(500);
+    first.resolve(snapshot(id, "streaming", 1));
+    await flush();
+    expect(appendBatches).toHaveBeenCalledTimes(2);
+    expect(appendBatches.mock.calls[1][1].map(value => value.sequence)).toEqual(
+      [1, 2, 3]
+    );
+    expect(transport.at(-1)).toEqual({
+      pendingUploadMs: 1_200,
+      lastUploadRttMs: 500,
+      lastUploadBatchCount: 3,
+    });
+    second.resolve(snapshot(id, "streaming", 4));
+    await flush();
+    expect(
+      appendBatches.mock.calls.map(call => call[1].map(value => value.sequence))
+    ).toEqual([[0], [1, 2, 3], [4, 5, 6]]);
+    expect(transport.at(-1)?.pendingUploadMs).toBe(0);
+    expect(append).not.toHaveBeenCalled();
+  });
+
+  it("publishes safe transport stats for the legacy callback and isolates consumer throws", async () => {
+    const delivery = deferred<RelaySnapshot>();
+    append.mockReturnValueOnce(delivery.promise);
+    const transport: RelayTransportStats[] = [];
+    relay = new OpenaiDiscordRelay({
+      begin,
+      append,
+      stop,
+      onError,
+      onState: value => states.push(value),
+      onTransport: stats => {
+        transport.push(stats);
+        throw new Error("private-consumer-error");
+      },
+    });
+    await relay.start();
+    await relay.attach(remote.stream);
+    emit();
+    emit();
+    expect(transport.at(-1)?.pendingUploadMs).toBe(400);
+    await vi.advanceTimersByTimeAsync(300);
+    delivery.resolve(snapshot(begin.mock.calls[0][0], "streaming", 1));
+    await flush();
+    expect(append.mock.calls.map(call => call[1])).toEqual([0, 1]);
+    expect(transport.some(stats => stats.lastUploadRttMs === 300)).toBe(true);
+    expect(transport.at(-1)?.pendingUploadMs).toBe(0);
+    expect(
+      transport.every(
+        stats =>
+          Object.keys(stats).sort().join(",") ===
+          "lastUploadBatchCount,lastUploadRttMs,pendingUploadMs"
+      )
+    ).toBe(true);
+    expect(JSON.stringify(transport)).not.toContain(begin.mock.calls[0][0]);
+    expect(JSON.stringify(states)).not.toContain("private-consumer");
+    expect(onError).not.toHaveBeenCalled();
+  });
+
+  it("checks every grouped batch encoding independently before making an HTTP call", async () => {
+    const { appendBatches } = groupedRelay();
+    const first = deferred<RelaySnapshot>();
+    appendBatches.mockReturnValueOnce(first.promise);
+    await relay.start();
+    await relay.attach(remote.stream);
+    emit();
+    for (let index = 0; index < 3; index++) emit();
+    const encode = vi.spyOn(globalThis, "btoa");
+    encode
+      .mockReturnValueOnce("A".repeat(51_200))
+      .mockReturnValueOnce("invalid");
+    first.resolve(snapshot(begin.mock.calls[0][0], "streaming", 1));
+    await flush();
+    expect(encode).toHaveBeenCalledTimes(2);
+    encode.mockRestore();
+    expect(appendBatches).toHaveBeenCalledTimes(1);
+    expect(onError).toHaveBeenCalledWith(
+      expect.stringContaining("invalid batch")
+    );
+    expect(states.at(-1)?.phase).toBe("error");
+  });
+
+  it("stops a pending multi-chunk request and prevents its late acknowledgement or old capture changing new stats", async () => {
+    const { appendBatches, transport } = groupedRelay();
+    const first = deferred<RelaySnapshot>();
+    const second = deferred<RelaySnapshot>();
+    appendBatches
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(second.promise);
+    await relay.start();
+    await relay.attach(remote.stream);
+    const oldId = begin.mock.calls[0][0];
+    const oldHandler = captures[0].port.onmessage!;
+    emit();
+    for (let index = 0; index < 5; index++) emit();
+    first.resolve(snapshot(oldId, "streaming", 1));
+    await flush();
+    expect(appendBatches.mock.calls[1][1]).toHaveLength(3);
+    relay.stop();
+    expect(transport.at(-1)?.pendingUploadMs).toBe(0);
+    await relay.start();
+    await relay.attach(remote.stream);
+    const newId = begin.mock.calls[1][0];
+    const count = transport.length;
+    const stateCount = states.length;
+    oldHandler({ data: batch() });
+    await vi.advanceTimersByTimeAsync(500);
+    second.resolve(snapshot(oldId, "streaming", 4));
+    await flush();
+    expect(transport).toHaveLength(count);
+    expect(states).toHaveLength(stateCount);
+    expect(appendBatches).toHaveBeenCalledTimes(2);
+    expect(stop).toHaveBeenCalledWith(oldId);
+    emit();
+    await flush();
+    expect(appendBatches.mock.calls[2][0]).toBe(newId);
+    expect(appendBatches.mock.calls[2][1].map(value => value.sequence)).toEqual(
+      [0]
+    );
+    expect(states.at(-1)?.receivedBatches).toBe(1);
+    expect(onError).not.toHaveBeenCalled();
+  });
+
+  for (const invalid of [
+    "session",
+    "phase",
+    "nonfinite",
+    "partial",
+    "fractional",
+    "null",
+  ])
+    it(`fails safely without replay for a malformed grouped ${invalid} acknowledgement`, async () => {
+      const { appendBatches, transport } = groupedRelay();
+      const first = deferred<RelaySnapshot>();
+      appendBatches.mockReturnValueOnce(first.promise);
+      await relay.start();
+      await relay.attach(remote.stream);
+      const id = begin.mock.calls[0][0];
+      emit();
+      for (let index = 0; index < 4; index++) emit();
+      appendBatches.mockImplementationOnce(async () => {
+        const value = snapshot(id, "streaming", 4);
+        if (invalid === "session") value.sessionId = "private-wrong-session";
+        if (invalid === "phase") value.phase = "stopped";
+        if (invalid === "nonfinite") value.bufferedMs = Number.NaN;
+        if (invalid === "partial") value.receivedBatches = 2;
+        if (invalid === "fractional") value.receivedBatches = 4.5;
+        return invalid === "null" ? (null as unknown as RelaySnapshot) : value;
+      });
+      first.resolve(snapshot(id, "streaming", 1));
+      await flush();
+      expect(appendBatches).toHaveBeenCalledTimes(2);
+      expect(onError).toHaveBeenCalledWith(
+        expect.stringContaining("delivery failed")
+      );
+      expect(states.at(-1)?.phase).toBe("error");
+      expect(transport.at(-1)?.pendingUploadMs).toBe(800);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(appendBatches).toHaveBeenCalledTimes(2);
+      expect(stop).toHaveBeenCalledTimes(1);
+      expect(JSON.stringify(states)).not.toContain("private-wrong-session");
+      expect(JSON.stringify(onError.mock.calls)).not.toContain(
+        "private-provider"
+      );
+    });
+
+  it("times out grouped delivery at three seconds and preserves failed pending diagnostics without a late update", async () => {
+    const { appendBatches, transport } = groupedRelay();
+    const delivery = deferred<RelaySnapshot>();
+    appendBatches.mockReturnValueOnce(delivery.promise);
+    await relay.start();
+    await relay.attach(remote.stream);
+    emit();
+    emit();
+    await vi.advanceTimersByTimeAsync(2_999);
+    expect(onError).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(onError).toHaveBeenCalledWith(
+      expect.stringContaining("delivery timed out")
+    );
+    expect(transport.at(-1)?.pendingUploadMs).toBe(400);
+    const count = transport.length;
+    delivery.resolve(snapshot(begin.mock.calls[0][0], "streaming", 1));
+    await flush();
+    expect(transport).toHaveLength(count);
+    expect(appendBatches).toHaveBeenCalledTimes(1);
+  });
+
+  it("fails closed at six waiting chunks under sustained unserviceable grouped latency instead of growing indefinitely", async () => {
+    const { appendBatches, onTransport, transport } = groupedRelay();
+    let maximumWaiting = 0;
+    onTransport.mockImplementation(stats => {
+      transport.push(stats);
+      const run = (relay as unknown as { run: { queue: unknown[] } | null })
+        .run;
+      maximumWaiting = Math.max(maximumWaiting, run?.queue.length ?? 0);
+    });
+    appendBatches.mockImplementation(
+      (id: string, batches: UploadBatch[]) =>
+        new Promise<RelaySnapshot>(resolve => {
+          setTimeout(
+            () =>
+              resolve(snapshot(id, "streaming", batches.at(-1)!.sequence + 1)),
+            900
+          );
+        })
+    );
+    await relay.start();
+    await relay.attach(remote.stream);
+    const handler = captures[0].port.onmessage!;
+    let produced = 0;
+    while (onError.mock.calls.length === 0 && produced < 100) {
+      await vi.advanceTimersByTimeAsync(200);
+      emit();
+      produced += 1;
+    }
+    expect(onError).toHaveBeenCalledWith(
+      expect.stringContaining("fell behind")
+    );
+    expect(maximumWaiting).toBe(6);
+    expect(transport.at(-1)?.pendingUploadMs).toBe(1_800);
+    expect(appendBatches.mock.calls.every(call => call[1].length <= 3)).toBe(
+      true
+    );
+    const requests = appendBatches.mock.calls.length;
+    const count = transport.length;
+    for (let index = 0; index < 100; index++) handler({ data: batch() });
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(appendBatches).toHaveBeenCalledTimes(requests);
+    expect(transport).toHaveLength(count);
+    expect(states.at(-1)?.phase).toBe("error");
+    console.info("unserviceable grouped relay reproducer", {
+      produced,
+      requests,
+      maximumWaiting,
+    });
+  });
+
+  it("reproduces overflow after 27 legacy acknowledgements even when server buffer is 200 ms and silence is 43", async () => {
+    const transport: RelayTransportStats[] = [];
+    relay = new OpenaiDiscordRelay({
+      begin,
+      append,
+      stop,
+      onError,
+      onState: value => states.push(value),
+      onTransport: stats => {
+        transport.push(stats);
+      },
+    });
+    append.mockImplementation(
+      (id: string, sequence: number) =>
+        new Promise<RelaySnapshot>(resolve => {
+          setTimeout(
+            () =>
+              resolve({
+                ...snapshot(id, "streaming", sequence + 1),
+                bufferedMs: 200,
+                silenceFrames: 43,
+              }),
+            sequence < 15 ? 200 : 300
+          );
+        })
+    );
+    await relay.start();
+    await relay.attach(remote.stream);
+    let produced = 0;
+    while (onError.mock.calls.length === 0 && produced < 100) {
+      await vi.advanceTimersByTimeAsync(200);
+      emit();
+      produced += 1;
+    }
+    expect(produced).toBe(35);
+    expect(append).toHaveBeenCalledTimes(28);
+    expect(states.at(-1)).toMatchObject({
+      phase: "error",
+      receivedBatches: 27,
+      bufferedMs: 200,
+      silenceFrames: 43,
+    });
+    expect(transport.at(-1)?.pendingUploadMs).toBe(1_400);
+    expect(onError).toHaveBeenCalledWith(
+      expect.stringContaining("fell behind")
+    );
+    console.info("observed legacy diagnostics reproducer", {
+      produced,
+      elapsedMs: produced * 200,
+      requests: append.mock.calls.length,
+      receivedBatches: 27,
+      serverBufferedMs: 200,
+      silenceFrames: 43,
+      browserPendingUploadMs: transport.at(-1)?.pendingUploadMs,
+    });
+  });
+
+  it("delivers 64 grouped chunks under the same latency profile and server diagnostics that overflow legacy after 27 acknowledgements", async () => {
+    const { appendBatches, transport } = groupedRelay();
+    const received: number[] = [];
+    appendBatches.mockImplementation(
+      (id: string, batches: UploadBatch[]) =>
+        new Promise<RelaySnapshot>(resolve => {
+          setTimeout(
+            () => {
+              received.push(...batches.map(value => value.sequence));
+              resolve({
+                ...snapshot(id, "streaming", batches.at(-1)!.sequence + 1),
+                bufferedMs: 200,
+                silenceFrames: 43,
+              });
+            },
+            batches[0].sequence < 15 ? 200 : 300
+          );
+        })
+    );
+    await relay.start();
+    await relay.attach(remote.stream);
+    for (let index = 0; index < 64; index++) {
+      await vi.advanceTimersByTimeAsync(200);
+      emit();
+    }
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(received).toEqual(Array.from({ length: 64 }, (_, index) => index));
+    expect(onError).not.toHaveBeenCalled();
+    expect(states.at(-1)).toMatchObject({
+      phase: "streaming",
+      receivedBatches: 64,
+      bufferedMs: 200,
+      silenceFrames: 43,
+    });
+    expect(transport.at(-1)?.pendingUploadMs).toBe(0);
+    console.info("observed grouped diagnostics after-reproducer", {
+      produced: 64,
+      received: received.length,
+      requests: appendBatches.mock.calls.length,
+      serverBufferedMs: 200,
+      silenceFrames: 43,
+      browserPendingUploadMs: transport.at(-1)?.pendingUploadMs,
+    });
+  });
+
+  it("caps grouped upload sequences at 0 through 599 without ever sending sequence 600", async () => {
+    const { appendBatches, transport } = groupedRelay();
+    await relay.start();
+    await relay.attach(remote.stream);
+    for (let index = 0; index < 200; index++) {
+      emit();
+      emit();
+      emit();
+      await flush();
+    }
+    expect(
+      appendBatches.mock.calls.flatMap(call =>
+        call[1].map(value => value.sequence)
+      )
+    ).toEqual(Array.from({ length: 600 }, (_, index) => index));
+    const count = appendBatches.mock.calls.length;
+    emit();
+    await flush();
+    expect(appendBatches).toHaveBeenCalledTimes(count);
+    expect(transport.at(-1)?.pendingUploadMs).toBe(0);
+    expect(states.at(-1)?.phase).toBe("stopped");
+    expect(onError).not.toHaveBeenCalled();
+  });
+
+  it("does not let a transport consumer Stop at request publication launch another upload", async () => {
+    const { appendBatches, onTransport, transport } = groupedRelay();
+    onTransport.mockImplementation(stats => {
+      transport.push(stats);
+      if (stats.pendingUploadMs > 0 && stats.lastUploadBatchCount > 0)
+        relay.stop();
+    });
+    await relay.start();
+    await relay.attach(remote.stream);
+    emit();
+    await flush();
+    expect(appendBatches).not.toHaveBeenCalled();
+    expect(stop).toHaveBeenCalledTimes(1);
+    expect(transport.at(-1)?.pendingUploadMs).toBe(0);
+    expect(states.at(-1)?.phase).toBe("stopped");
+  });
+
+  it.each(["stop", "transport", "state"])(
+    "does not let old terminal %s callbacks overwrite or stop a reentrant new session",
+    async origin => {
+      let oldId = "";
+      let armed = false;
+      let restarted = false;
+      let nextStart: Promise<void> | undefined;
+      const restart = () => {
+        if (restarted) return;
+        restarted = true;
+        nextStart = relay.start();
+        void nextStart.catch(() => undefined);
+      };
+      const appendBatches = vi.fn(
+        async (
+          id: string,
+          batches: Array<{ sequence: number; pcmBase64: string }>
+        ) => snapshot(id, "streaming", batches.at(-1)!.sequence + 1)
+      );
+      relay = new OpenaiDiscordRelay({
+        begin,
+        append,
+        appendBatches,
+        stop: id => {
+          const response = stop(id);
+          if (armed && origin === "stop" && id === oldId) restart();
+          return response;
+        },
+        onTransport: () => {
+          if (armed && origin === "transport") restart();
+        },
+        onState: value => {
+          states.push(value);
+          if (
+            armed &&
+            origin === "state" &&
+            value.sessionId === oldId &&
+            value.phase === "error"
+          )
+            restart();
+        },
+        onError: message => {
+          onError(message);
+          relay.stop();
+        },
+      });
+      await relay.start();
+      oldId = begin.mock.calls[0][0];
+      await relay.attach(remote.stream);
+      armed = true;
+      emit(new ArrayBuffer(2));
+      expect(restarted).toBe(true);
+      await nextStart;
+      await flush();
+      const newId = begin.mock.calls[1][0];
+      expect(newId).not.toBe(oldId);
+      const nextIndex = states.findIndex(value => value.sessionId === newId);
+      expect(nextIndex).toBeGreaterThanOrEqual(0);
+      expect(
+        states.slice(nextIndex).every(value => value.sessionId === newId)
+      ).toBe(true);
+      expect(states.at(-1)).toMatchObject({
+        sessionId: newId,
+        phase: "buffering",
+      });
+      expect(onError).not.toHaveBeenCalled();
+      expect(stop.mock.calls.map(call => call[0])).toEqual([oldId]);
+      await relay.attach(remote.stream);
+      emit();
+      await flush();
+      expect(appendBatches).toHaveBeenCalledTimes(1);
+      expect(appendBatches.mock.calls[0][0]).toBe(newId);
+      expect(states.at(-1)).toMatchObject({
+        sessionId: newId,
+        phase: "streaming",
+      });
+    }
+  );
+
+  it("disposes pending grouped delivery without publishing any terminal or late transport stats", async () => {
+    const { appendBatches, transport } = groupedRelay();
+    const delivery = deferred<RelaySnapshot>();
+    appendBatches.mockReturnValueOnce(delivery.promise);
+    await relay.start();
+    await relay.attach(remote.stream);
+    emit();
+    emit();
+    const count = transport.length;
+    relay.dispose();
+    delivery.resolve(snapshot(begin.mock.calls[0][0], "streaming", 1));
+    await flush();
+    expect(transport).toHaveLength(count);
+    expect(appendBatches).toHaveBeenCalledTimes(1);
+    expect(stop).toHaveBeenCalledTimes(1);
+    expect(onError).not.toHaveBeenCalled();
   });
 
   it("bounds the backlog at six pending batches and stops rather than accumulating", async () => {

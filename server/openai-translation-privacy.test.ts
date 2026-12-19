@@ -30,7 +30,12 @@ it("excludes live captions, ephemeral token requests and SDP from development de
       method: "POST",
       body: "synthetic-token-request",
     });
-    for (const route of ["beginRelay", "appendRelay", "stopRelay"])
+    for (const route of [
+      "beginRelay",
+      "appendRelay",
+      "appendRelayBatches",
+      "stopRelay",
+    ])
       await window.fetch(`/api/trpc/openaiTranslation.${route}`, {
         method: "POST",
         body: "synthetic-private-relay-audio-and-id",

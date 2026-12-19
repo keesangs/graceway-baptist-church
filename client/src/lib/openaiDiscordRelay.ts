@@ -1,12 +1,22 @@
 import {
   RELAY_BASE64_LENGTH,
+  RELAY_BATCH_MS,
   RELAY_MAX_SECONDS,
+  RELAY_MAX_UPLOAD_BATCHES,
   RELAY_PCM_BYTES,
   RELAY_SAMPLE_RATE,
+  RELAY_UPLOAD_BODY_BYTES,
   type RelaySnapshot,
 } from "@shared/openaiDiscordRelay";
 
 export type { RelaySnapshot } from "@shared/openaiDiscordRelay";
+
+/** Browser transport timings only; never audio, session IDs or provider data. */
+export type RelayTransportStats = {
+  pendingUploadMs: number;
+  lastUploadRttMs: number;
+  lastUploadBatchCount: number;
+};
 
 const WORKLET_URL = "/openai-discord-capture.js";
 const WORKLET_NAME = "openai-discord-capture";
@@ -71,6 +81,9 @@ type Run = {
   attached: boolean;
   queue: Batch[];
   inFlight: boolean;
+  uploadBatchCount: number;
+  lastUploadRttMs: number;
+  lastUploadBatchCount: number;
   nextSequence: number;
   cap: ReturnType<typeof setTimeout> | null;
   snapshot: RelaySnapshot;
@@ -83,9 +96,14 @@ type Callbacks = {
     sequence: number,
     pcmBase64: string
   ) => Promise<RelaySnapshot>;
+  appendBatches?: (
+    sessionId: string,
+    batches: Array<{ sequence: number; pcmBase64: string }>
+  ) => Promise<RelaySnapshot>;
   stop: (sessionId: string) => Promise<RelaySnapshot>;
   onState: (state: RelaySnapshot) => void;
   onError: (safeMessage: string) => void;
+  onTransport?: (stats: RelayTransportStats) => void;
 };
 
 /** Remote English audio only. The translation controller owns all stream tracks. */
@@ -114,6 +132,27 @@ export class OpenaiDiscordRelay {
     } catch {
       /* Consumer lifetime is independent of media cleanup. */
     }
+  }
+
+  private transportStats(run: Run): RelayTransportStats {
+    return {
+      pendingUploadMs:
+        (run.queue.length + run.uploadBatchCount) * RELAY_BATCH_MS,
+      lastUploadRttMs: run.lastUploadRttMs,
+      lastUploadBatchCount: run.lastUploadBatchCount,
+    };
+  }
+
+  private notifyTransport(stats: RelayTransportStats) {
+    try {
+      this.callbacks.onTransport?.({ ...stats });
+    } catch {
+      /* Optional diagnostics must never strand capture or delivery. */
+    }
+  }
+
+  private publishTransport(run: Run) {
+    if (this.current(run)) this.notifyTransport(this.transportStats(run));
   }
 
   private snapshot(run: Run, value: RelaySnapshot): RelaySnapshot {
@@ -155,12 +194,17 @@ export class OpenaiDiscordRelay {
     notify = true
   ) {
     if (this.run !== run) return;
+    // Preserve the failed backlog for diagnosis, but release every PCM buffer.
+    const transport = this.transportStats(run);
+    if (phase === "stopped") transport.pendingUploadMs = 0;
     this.run = null;
     this.generation += 1;
+    const finishedGeneration = this.generation;
     run.abort.abort();
     if (run.cap !== null) clearTimeout(run.cap);
     run.cap = null;
     run.queue.length = 0;
+    run.uploadBatchCount = 0;
     run.attached = run.attaching = false;
     if (run.capture) {
       run.capture.onprocessorerror = null;
@@ -195,13 +239,31 @@ export class OpenaiDiscordRelay {
     }
     // This UUID exists before any asynchronous start work, even pending begin.
     this.requestStop(run.sessionId);
-    if (notify && !this.disposed) {
+    if (
+      notify &&
+      !this.disposed &&
+      this.run === null &&
+      this.generation === finishedGeneration
+    ) {
+      this.notifyTransport(transport);
+    }
+    if (
+      notify &&
+      !this.disposed &&
+      this.run === null &&
+      this.generation === finishedGeneration
+    ) {
       try {
         this.callbacks.onState({ ...run.snapshot, phase, message });
       } catch {
         /* Do not let a detached UI prevent the error callback. */
       }
-      if (phase === "error") {
+      if (
+        phase === "error" &&
+        !this.disposed &&
+        this.run === null &&
+        this.generation === finishedGeneration
+      ) {
         try {
           this.callbacks.onError(message);
         } catch {
@@ -267,6 +329,9 @@ export class OpenaiDiscordRelay {
       attached: false,
       queue: [],
       inFlight: false,
+      uploadBatchCount: 0,
+      lastUploadRttMs: 0,
+      lastUploadBatchCount: 0,
       nextSequence: 0,
       cap: null,
       snapshot: {
@@ -332,6 +397,7 @@ export class OpenaiDiscordRelay {
         run.cap = setTimeout(() => {
           if (this.current(run)) this.finish(run, "stopped", MESSAGES.capped);
         }, RELAY_MAX_SECONDS * 1_000);
+      this.publishTransport(run);
       this.publish(run, run.snapshot);
       const [, response] = await this.wait(
         run,
@@ -345,6 +411,7 @@ export class OpenaiDiscordRelay {
       if (!["starting", "buffering", "streaming"].includes(snapshot.phase))
         throw new RelayError(MESSAGES.begin);
       this.publish(run, snapshot);
+      this.publishTransport(run);
     } catch (error) {
       const message = error instanceof RelayError ? error.message : failure;
       if (this.current(run)) this.finish(run, "error", message);
@@ -402,6 +469,7 @@ export class OpenaiDiscordRelay {
       run.mute.connect(context.destination);
       run.attached = true;
       run.attaching = false;
+      this.publishTransport(run);
     } catch {
       if (this.current(run)) this.finish(run, "error", MESSAGES.capture);
       // Errors are reported through onError so an ontrack handler can safely use
@@ -423,7 +491,8 @@ export class OpenaiDiscordRelay {
       return;
     }
     run.queue.push({ sequence: run.nextSequence++, pcm: data });
-    if (!run.inFlight) void this.drain(run);
+    this.publishTransport(run);
+    if (this.current(run) && !run.inFlight) void this.drain(run);
   }
 
   private encode(pcm: ArrayBuffer) {
@@ -443,20 +512,54 @@ export class OpenaiDiscordRelay {
     run.inFlight = true;
     try {
       while (this.current(run) && run.queue.length > 0) {
-        const batch = run.queue.shift()!;
-        const encoded = this.encode(batch.pcm);
+        // First capture is immediate. Only chunks already waiting for the prior
+        // acknowledgement are grouped; never delay capture to coalesce uploads.
+        const batches = run.queue.splice(
+          0,
+          this.callbacks.appendBatches ? RELAY_MAX_UPLOAD_BATCHES : 1
+        );
+        run.uploadBatchCount = batches.length;
+        const encoded = batches.map(batch => ({
+          sequence: batch.sequence,
+          pcmBase64: this.encode(batch.pcm),
+        }));
+        if (
+          this.callbacks.appendBatches &&
+          JSON.stringify({ sessionId: run.sessionId, batches: encoded })
+            .length > RELAY_UPLOAD_BODY_BYTES
+        ) {
+          throw new RelayError(MESSAGES.invalidBatch);
+        }
+        const startedAt = Date.now();
+        run.lastUploadBatchCount = batches.length;
+        this.publishTransport(run);
+        if (!this.current(run)) return;
         const response = await this.wait(
           run,
           Promise.resolve(
-            this.callbacks.append(run.sessionId, batch.sequence, encoded)
+            this.callbacks.appendBatches
+              ? this.callbacks.appendBatches(run.sessionId, encoded)
+              : this.callbacks.append(
+                  run.sessionId,
+                  encoded[0].sequence,
+                  encoded[0].pcmBase64
+                )
           ),
           UPLOAD_TIMEOUT_MS,
           MESSAGES.uploadTimeout
         );
         if (!this.current(run)) return;
         const snapshot = this.snapshot(run, response);
-        if (!["starting", "buffering", "streaming"].includes(snapshot.phase))
+        if (
+          !["starting", "buffering", "streaming"].includes(snapshot.phase) ||
+          (this.callbacks.appendBatches &&
+            response.receivedBatches !== encoded.at(-1)!.sequence + 1)
+        ) {
           throw new RelayError(MESSAGES.upload);
+        }
+        run.uploadBatchCount = 0;
+        run.lastUploadRttMs = Math.max(0, Date.now() - startedAt);
+        this.publishTransport(run);
         this.publish(run, snapshot);
       }
     } catch (error) {

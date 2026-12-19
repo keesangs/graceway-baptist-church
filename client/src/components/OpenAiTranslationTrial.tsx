@@ -1,6 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { trpc } from "@/lib/trpc";
-import { OpenaiDiscordRelay } from "@/lib/openaiDiscordRelay";
+import {
+  OpenaiDiscordRelay,
+  type RelayTransportStats,
+} from "@/lib/openaiDiscordRelay";
 import type { RelaySnapshot } from "@shared/openaiDiscordRelay";
 import {
   OpenaiTranslationSession,
@@ -53,11 +56,20 @@ export default function OpenAiTranslationTrial() {
   const appendRelay = trpc.openaiTranslation.appendRelay.useMutation({
     retry: false,
   });
+  const appendRelayBatches =
+    trpc.openaiTranslation.appendRelayBatches.useMutation({
+      retry: false,
+    });
   const stopRelay = trpc.openaiTranslation.stopRelay.useMutation({
     retry: false,
   });
-  const relayApi = useRef({ beginRelay, appendRelay, stopRelay });
-  relayApi.current = { beginRelay, appendRelay, stopRelay };
+  const relayApi = useRef({
+    beginRelay,
+    appendRelay,
+    appendRelayBatches,
+    stopRelay,
+  });
+  relayApi.current = { beginRelay, appendRelay, appendRelayBatches, stopRelay };
   const relay = useRef<OpenaiDiscordRelay | null>(null);
   const [broadcast, setBroadcast] = useState(false);
   const broadcasting = useRef(false);
@@ -65,6 +77,11 @@ export default function OpenAiTranslationTrial() {
   const startGuard = useRef(false);
   const startGeneration = useRef(0);
   const [relayFailure, setRelayFailure] = useState("");
+  const [relayTransport, setRelayTransport] = useState<RelayTransportStats>({
+    pendingUploadMs: 0,
+    lastUploadRttMs: 0,
+    lastUploadBatchCount: 0,
+  });
   const [relayState, setRelayState] = useState<RelaySnapshot>({
     sessionId: null,
     phase: "idle",
@@ -186,7 +203,12 @@ export default function OpenAiTranslationTrial() {
           sequence,
           pcmBase64,
         }),
+      appendBatches: (sessionId, batches) =>
+        relayApi.current.appendRelayBatches.mutateAsync({ sessionId, batches }),
       stop: sessionId => relayApi.current.stopRelay.mutateAsync({ sessionId }),
+      onTransport: next => {
+        if (!disposed) setRelayTransport(next);
+      },
       onState: next => {
         if (!disposed) setRelayState(next);
       },
@@ -457,10 +479,17 @@ export default function OpenAiTranslationTrial() {
           >
             <strong>Discord: {relayState.phase}</strong> · {relayState.message}
             <p className="mt-1 text-xs">
-              Buffer: {Math.round(relayState.bufferedMs)}ms · Silence fill
-              frames: {relayState.silenceFrames} · Audio batches:{" "}
+              Server audio buffer: {Math.round(relayState.bufferedMs)}ms ·
+              Silence fill frames: {relayState.silenceFrames} · Audio batches:{" "}
               {relayState.receivedBatches}. These are server delivery counters,
               not a listener-quality guarantee.
+            </p>
+            <p aria-label="Discord upload timing" className="mt-2 text-xs">
+              Browser pending upload: {relayTransport.pendingUploadMs}ms · Last
+              upload round trip: {relayTransport.lastUploadRttMs}ms · Last
+              request: {relayTransport.lastUploadBatchCount} audio chunks. These
+              are browser upload measurements, separate from the server audio
+              buffer.
             </p>
           </section>
         )}

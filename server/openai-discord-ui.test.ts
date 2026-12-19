@@ -2,6 +2,7 @@
 import React from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -11,11 +12,13 @@ import {
 const mocks = vi.hoisted(() => ({
   begin: vi.fn(),
   append: vi.fn(),
+  appendBatches: vi.fn(),
   stop: vi.fn(),
   token: vi.fn(),
   attach: vi.fn(),
   close: vi.fn(),
   dispose: vi.fn(),
+  callbacks: null as any,
 }));
 vi.mock("@/lib/trpc", () => ({
   trpc: {
@@ -25,13 +28,18 @@ vi.mock("@/lib/trpc", () => ({
       createSession: { useMutation: () => ({ mutateAsync: mocks.token }) },
       beginRelay: { useMutation: () => ({ mutateAsync: mocks.begin }) },
       appendRelay: { useMutation: () => ({ mutateAsync: mocks.append }) },
+      appendRelayBatches: {
+        useMutation: () => ({ mutateAsync: mocks.appendBatches }),
+      },
       stopRelay: { useMutation: () => ({ mutateAsync: mocks.stop }) },
     },
   },
 }));
 vi.mock("@/lib/openaiDiscordRelay", () => ({
   OpenaiDiscordRelay: class {
-    constructor(private callbacks: any) {}
+    constructor(private callbacks: any) {
+      mocks.callbacks = callbacks;
+    }
     async start() {
       await this.callbacks.begin("synthetic-id");
       this.callbacks.onState({
@@ -84,8 +92,11 @@ beforeEach(() => {
   vi.stubGlobal("isSecureContext", true);
   vi.stubGlobal("RTCPeerConnection", Peer);
   vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("v=0\r\n")));
-  for (const fn of Object.values(mocks)) fn.mockReset();
+  for (const fn of Object.values(mocks))
+    if (typeof fn === "function") fn.mockReset();
+  mocks.callbacks = null;
   mocks.begin.mockResolvedValue({});
+  mocks.appendBatches.mockResolvedValue({});
   mocks.token.mockResolvedValue({
     clientSecret: "ek_synthetic",
     expiresAt: Date.now() / 1000 + 60,
@@ -94,12 +105,10 @@ beforeEach(() => {
     pilotMaxSeconds: 120,
   });
   track = { stop: vi.fn(), onended: null };
-  mic = vi
-    .fn()
-    .mockResolvedValue({
-      getTracks: () => [track],
-      getAudioTracks: () => [track],
-    });
+  mic = vi.fn().mockResolvedValue({
+    getTracks: () => [track],
+    getAudioTracks: () => [track],
+  });
   Object.defineProperty(navigator, "mediaDevices", {
     configurable: true,
     value: { getUserMedia: mic, enumerateDevices: async () => [] },
@@ -189,4 +198,43 @@ it("Stop during pending reservation prevents a late result from opening the micr
   expect(mocks.close).toHaveBeenCalled();
   view.unmount();
   expect(mocks.dispose).toHaveBeenCalled();
+});
+
+it("uses the grouped mutation and distinguishes browser pending upload from server buffer", async () => {
+  render(React.createElement(OpenAiTranslationTrial));
+  choose();
+  await waitFor(() => expect(mic).toHaveBeenCalledTimes(1));
+  const batches = [
+    { sequence: 27, pcmBase64: "synthetic-pcm-one" },
+    { sequence: 28, pcmBase64: "synthetic-pcm-two" },
+  ];
+  await mocks.callbacks.appendBatches("synthetic-id", batches);
+  expect(mocks.appendBatches).toHaveBeenCalledWith({
+    sessionId: "synthetic-id",
+    batches,
+  });
+  expect(mocks.append).not.toHaveBeenCalled();
+  act(() => {
+    mocks.callbacks.onTransport({
+      pendingUploadMs: 1200,
+      lastUploadRttMs: 300,
+      lastUploadBatchCount: 2,
+    });
+    mocks.callbacks.onState({
+      sessionId: "synthetic-id",
+      phase: "error",
+      message: "The Discord audio connection fell behind.",
+      bufferedMs: 200,
+      silenceFrames: 43,
+      receivedBatches: 27,
+    });
+  });
+  const panel = screen.getByLabelText("Discord translation relay");
+  expect(panel.textContent).toContain("Server audio buffer: 200ms");
+  expect(panel.textContent).toContain("Silence fill frames: 43");
+  expect(panel.textContent).toContain("Audio batches: 27");
+  const timing = screen.getByLabelText("Discord upload timing");
+  expect(timing.textContent).toContain("Browser pending upload: 1200ms");
+  expect(timing.textContent).toContain("upload round trip: 300ms");
+  expect(timing.textContent).toContain("Last request: 2 audio chunks");
 });

@@ -15,6 +15,7 @@ const mocks = vi.hoisted(() => ({
   mutateAsync: vi.fn(),
   begin: vi.fn(),
   append: vi.fn(),
+  appendBatches: vi.fn(),
   stop: vi.fn(),
 }));
 vi.mock("@/lib/trpc", () => ({
@@ -22,6 +23,9 @@ vi.mock("@/lib/trpc", () => ({
     openaiTranslation: {
       beginRelay: { useMutation: () => ({ mutateAsync: mocks.begin }) },
       appendRelay: { useMutation: () => ({ mutateAsync: mocks.append }) },
+      appendRelayBatches: {
+        useMutation: () => ({ mutateAsync: mocks.appendBatches }),
+      },
       stopRelay: { useMutation: () => ({ mutateAsync: mocks.stop }) },
       relayStatus: { useQuery: () => ({ data: undefined, error: null }) },
       status: {
@@ -74,6 +78,7 @@ beforeEach(() => {
   mocks.configured = true;
   mocks.begin.mockReset();
   mocks.append.mockReset();
+  mocks.appendBatches.mockReset();
   mocks.stop.mockReset();
   mocks.mutateAsync.mockReset().mockImplementation(async () => ({
     clientSecret: "ek_synthetic",
