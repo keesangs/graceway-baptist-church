@@ -30,6 +30,11 @@ it("excludes live captions, ephemeral token requests and SDP from development de
       method: "POST",
       body: "synthetic-token-request",
     });
+    for (const route of ["beginRelay", "appendRelay", "stopRelay"])
+      await window.fetch(`/api/trpc/openaiTranslation.${route}`, {
+        method: "POST",
+        body: "synthetic-private-relay-audio-and-id",
+      });
     await window.fetch(
       "https://api.openai.com/v1/realtime/translations/calls",
       {
@@ -58,6 +63,9 @@ it("excludes live captions, ephemeral token requests and SDP from development de
       expect(options.body).not.toContain("synthetic-private-caption");
       expect(options.body).not.toContain("synthetic_private_token");
       expect(options.body).not.toContain("synthetic-private-SDP");
+      expect(options.body).not.toContain(
+        "synthetic-private-relay-audio-and-id"
+      );
     }
   } finally {
     window.close();

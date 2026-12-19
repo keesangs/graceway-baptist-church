@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { TRPCError } from "@trpc/server";
+import { OpenaiDiscordAudio } from "./openaiDiscordAudio";
+import { RELAY_MAX_SECONDS, RELAY_PCM_BYTES, type RelaySnapshot } from "../shared/openaiDiscordRelay";
 import { discordChannelInputSchema, savedDiscordChannelSchema } from "../shared/discordChannelControls";
 import { readChannelPreferences, saveChannelPreferences } from "./discordChannelPreferences";
 import { prepareTranscriptFeed } from "../shared/discordTranscriptFeed";
@@ -109,9 +111,152 @@ let channelPreferencesInitialized = false;
 let channelPreferencesPromise: Promise<void> | undefined;
 let channelSaving = false;
 
+let relayConnectionFailed = false;
+type RelayLease = {
+  owner: number; id: string; snapshot: RelaySnapshot; audio?: OpenaiDiscordAudio;
+  beginning?: Promise<RelaySnapshot>; retirement?: Promise<void>; timer?: NodeJS.Timeout;
+  startedAt: number; lastIngressAt: number; nextSequence: number; generation: number;
+};
+let relayLease: RelayLease | undefined;
+const relayTombstones = new Map<number, string[]>();
+const relayLastStatus = new Map<number, RelaySnapshot>();
+const relayResources = new WeakSet<object>();
+const idleRelay = (): RelaySnapshot => ({ sessionId: null, phase: "idle", message: "Discord relay is idle.", bufferedMs: 0, silenceFrames: 0, receivedBatches: 0 });
+function validateRelayOwner(userId: number, sessionId?: string) {
+  if (!Number.isSafeInteger(userId) || userId <= 0 || (sessionId !== undefined && !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(sessionId))) {
+    throw new TRPCError({ code: "BAD_REQUEST", message: "Invalid Discord relay request." });
+  }
+}
+function rememberRelayStop(owner: number, id: string) {
+  const ids = relayTombstones.get(owner) ?? [];
+  if (!ids.includes(id)) ids.push(id);
+  if (ids.length > 64) ids.shift();
+  relayTombstones.set(owner, ids);
+  if (relayTombstones.size > 128) relayTombstones.delete(relayTombstones.keys().next().value!);
+}
+function relaySnapshot(lease: RelayLease): RelaySnapshot {
+  return { ...lease.snapshot, bufferedMs: lease.audio?.bufferedMs ?? 0, silenceFrames: lease.audio?.silenceFrames ?? lease.snapshot.silenceFrames };
+}
+function terminateRelay(lease: RelayLease, phase: "stopped" | "error", message: string) {
+  if (lease.retirement || ["stopped", "error"].includes(lease.snapshot.phase)) return;
+  rememberRelayStop(lease.owner, lease.id);
+  if (lease.timer) clearInterval(lease.timer);
+  lease.snapshot = { ...relaySnapshot(lease), phase, message, bufferedMs: 0 };
+  relayLastStatus.set(lease.owner, { ...lease.snapshot });
+  if (relayLastStatus.size > 128) relayLastStatus.delete(relayLastStatus.keys().next().value!);
+  // Stop only the resource belonging to this lease, never a newer paragraph
+  // or relay. Keep the lease reserved until its own worker actually exits.
+  if (lease.audio?.resource && player.state.status !== AudioPlayerStatus.Idle && player.state.resource === lease.audio.resource) player.stop(true);
+  lease.retirement = (lease.audio?.close() ?? Promise.resolve()).then(() => {
+    if (relayLease === lease) relayLease = undefined;
+  });
+}
+function rejectRelayAdmission() {
+  if (relayLease) throw new TRPCError({ code: "CONFLICT", message: "Stop the OpenAI Discord relay before manual playback." });
+}
+
+export function getOpenaiDiscordRelayStatus(userId: number): RelaySnapshot {
+  validateRelayOwner(userId);
+  if (relayLease?.owner === userId) return relaySnapshot(relayLease);
+  return { ...(relayLastStatus.get(userId) ?? idleRelay()) };
+}
+
+export async function beginOpenaiDiscordRelay(userId: number, sessionId: string): Promise<RelaySnapshot> {
+  validateRelayOwner(userId, sessionId);
+  if (relayLease?.owner === userId && relayLease.id === sessionId) {
+    const existing = relayLease;
+    if (!existing.retirement) await existing.beginning;
+    return relaySnapshot(existing);
+  }
+  if (relayTombstones.get(userId)?.includes(sessionId)) throw new TRPCError({ code: "CONFLICT", message: "This Discord relay session has already stopped. Start a new session explicitly." });
+  if (relayLease) throw new TRPCError({ code: "CONFLICT", message: "Discord player is reserved. Wait for playback cleanup." });
+  if (runtimeState !== "connected" || connection?.state.status !== VoiceConnectionStatus.Ready) throw new TRPCError({ code: "CONFLICT", message: "Discord bot must already be Connected and voice Ready." });
+  if (processing || currentText || queue.length || player.state.status !== AudioPlayerStatus.Idle
+    || Array.from(paragraphBatches.values()).some(batch => ["queued", "playing"].includes(batch.value.status))) throw new TRPCError({ code: "CONFLICT", message: "Discord player must be idle before starting the relay." });
+  const now = Date.now();
+  const lease: RelayLease = { owner: userId, id: sessionId, snapshot: { ...idleRelay(), sessionId, phase: "starting", message: "Preparing Discord relay encoder." }, startedAt: now, lastIngressAt: now, nextSequence: 0, generation: queueGeneration };
+  relayLease = lease;
+  lease.timer = setInterval(() => {
+    if (relayLease !== lease || lease.retirement) return;
+    if (Date.now() - lease.startedAt >= RELAY_MAX_SECONDS * 1_000) terminateRelay(lease, "stopped", "Discord relay reached its 120-second limit.");
+    else if (lease.nextSequence === 0 ? Date.now() - lease.startedAt >= 25_000 : Date.now() - lease.lastIngressAt >= 3_000) terminateRelay(lease, "error", "Discord relay audio ingress timed out.");
+    else if (runtimeState !== "connected" || connection?.state.status !== VoiceConnectionStatus.Ready || lease.generation !== queueGeneration) terminateRelay(lease, "error", "Discord relay lost its ready connection.");
+  }, 100);
+  lease.timer.unref();
+  lease.beginning = (async () => {
+    try {
+      lease.audio = new OpenaiDiscordAudio({
+        onPlayable: resource => {
+          relayResources.add(resource);
+          if (relayLease !== lease || lease.retirement || lease.generation !== queueGeneration || runtimeState !== "connected" || connection?.state.status !== VoiceConnectionStatus.Ready) {
+            terminateRelay(lease, "error", "Discord relay lost its ready connection.");
+            resource.playStream.destroy();
+            return;
+          }
+          lease.snapshot.phase = "streaming";
+          lease.snapshot.message = "Relaying English audio to Discord.";
+          player.play(resource);
+        },
+        onFailure: message => terminateRelay(lease, "error", message),
+      });
+      await lease.audio.ready;
+      if (relayLease === lease && !lease.retirement) {
+        lease.snapshot.phase = "buffering";
+        lease.snapshot.message = "Buffering English audio for Discord.";
+      }
+    } catch { terminateRelay(lease, "error", "Discord relay encoder could not start."); }
+    return relaySnapshot(lease);
+  })();
+  return lease.beginning;
+}
+
+export async function appendOpenaiDiscordRelay(userId: number, sessionId: string, sequence: number, pcm: Buffer): Promise<RelaySnapshot> {
+  validateRelayOwner(userId, sessionId);
+  const lease = relayLease;
+  if (!lease || lease.owner !== userId || lease.id !== sessionId) throw new TRPCError({ code: "FORBIDDEN", message: "Discord relay session is not owned by this operator." });
+  if (lease.retirement || !lease.audio || !["buffering", "streaming"].includes(lease.snapshot.phase)) throw new TRPCError({ code: "CONFLICT", message: "Discord relay is not accepting audio." });
+  if (runtimeState !== "connected" || connection?.state.status !== VoiceConnectionStatus.Ready || lease.generation !== queueGeneration) {
+    terminateRelay(lease, "error", "Discord relay lost its ready connection.");
+    throw new TRPCError({ code: "CONFLICT", message: "Discord relay lost its ready connection." });
+  }
+  const elapsed = Date.now() - lease.startedAt;
+  if (!Number.isSafeInteger(sequence) || sequence !== lease.nextSequence || !Buffer.isBuffer(pcm) || pcm.length !== RELAY_PCM_BYTES
+    || lease.nextSequence >= RELAY_MAX_SECONDS * 5 || elapsed >= RELAY_MAX_SECONDS * 1_000
+    || (lease.nextSequence + 1) * 200 > elapsed + 1_200) {
+    terminateRelay(lease, "error", "Discord relay audio sequence, size or rate exceeded the safe limit.");
+    throw new TRPCError({ code: "BAD_REQUEST", message: "Discord relay audio sequence, size or rate exceeded the safe limit." });
+  }
+  lease.nextSequence += 1;
+  lease.lastIngressAt = Date.now();
+  try { await lease.audio.append(pcm); }
+  catch {
+    terminateRelay(lease, "error", "Discord relay audio encoding failed.");
+    throw new TRPCError({ code: "CONFLICT", message: "Discord relay audio was not delivered. Start a new session explicitly." });
+  }
+  // Never consult the global status here: an old append cannot report a new
+  // administrator's id or succeed after Stop/reset/retirement.
+  if (relayLease !== lease || lease.retirement || lease.generation !== queueGeneration) throw new TRPCError({ code: "CONFLICT", message: "Discord relay stopped before audio acknowledgement." });
+  lease.snapshot.receivedBatches += 1;
+  return relaySnapshot(lease);
+}
+
+export function stopOpenaiDiscordRelay(userId: number, sessionId: string): RelaySnapshot {
+  validateRelayOwner(userId, sessionId);
+  if (relayLease?.id === sessionId && relayLease.owner !== userId) throw new TRPCError({ code: "FORBIDDEN", message: "Discord relay session is not owned by this operator." });
+  rememberRelayStop(userId, sessionId); // Stop before a delayed Begin is terminal.
+  if (relayLease?.owner === userId && relayLease.id === sessionId) {
+    terminateRelay(relayLease, "stopped", "Discord relay stopped by operator.");
+    return relaySnapshot(relayLease);
+  }
+  const result: RelaySnapshot = { ...idleRelay(), sessionId, phase: "stopped", message: "Discord relay stopped by operator." };
+  relayLastStatus.set(userId, result);
+  if (relayLastStatus.size > 128) relayLastStatus.delete(relayLastStatus.keys().next().value!);
+  return { ...result };
+}
+
 function canEditChannelSettings() {
   return ["stopped", "disabled"].includes(runtimeState) && !started && !connection && !startupPromise
-    && !processing && !queue.length && !recoveryTimer && !startupRetryTimer && !channelSaving;
+    && !processing && !queue.length && !recoveryTimer && !startupRetryTimer && !channelSaving && !relayLease;
 }
 
 export async function initializeDiscordChannelPreferences() {
@@ -183,6 +328,7 @@ function updateParagraphBatch(item: HistoryItem, status: "playing" | "completed"
   emitParagraphBatch(batch);
 }
 export function queueDiscordTranscriptParagraph(input: { id: string; transcriptId: number; paragraphIndex: number; text: string }, onUpdate: (batch: ParagraphBatch) => void): ParagraphBatch {
+  rejectRelayAdmission();
   const existing = getDiscordParagraphBatch(input.id);
   if (existing) return existing;
   if (runtimeState !== "connected" || connection?.state.status !== VoiceConnectionStatus.Ready) throw new Error("Discord 봇이 Connected 상태일 때 문단을 송출할 수 있습니다.");
@@ -250,7 +396,7 @@ function markError(item: HistoryItem, stage: VoiceFailureStage, error: unknown) 
 }
 
 function scheduleVoiceRecovery(error: unknown) {
-  if (!connection || !started || recoveryTimer) return;
+  if (!connection || !started || recoveryTimer || relayConnectionFailed) return;
   const detail = error instanceof Error ? error.message.replace(/\s+/g, " ").slice(0, 220) : String(error).replace(/\s+/g, " ").slice(0, 220);
   const attempt = recoveryAttempts + 1;
   if (attempt > 5) {
@@ -305,13 +451,13 @@ async function playPcm(pcm: Buffer) {
   } finally {
     diagnostics.wallPlaybackMs = Math.round(performance.now() - begin);
     readyConnection.off("stateChange", onConnectionState);
-    if (player.state.status !== AudioPlayerStatus.Idle) player.stop(true);
+    if (player.state.status !== AudioPlayerStatus.Idle && player.state.resource === resource) player.stop(true);
     console.info("[discord-tts] playback metrics", JSON.stringify({ instanceId, ...diagnostics }));
   }
 }
 
 async function processQueue() {
-  if (processing) return;
+  if (processing || relayLease) return;
   processing = true;
   const generation = queueGeneration;
   try {
@@ -353,6 +499,7 @@ async function processQueue() {
 }
 
 function enqueueText(text: string) {
+  if (relayLease) return; // Discard live messages; never defer them for replay.
   for (const sentence of splitDiscordTextIntoSentences(text)) {
     const item: HistoryItem = {
       id: randomUUID(),
@@ -370,12 +517,14 @@ function enqueueText(text: string) {
 }
 
 export function queueDiscordTtsTest(text: string) {
+  rejectRelayAdmission();
   if (runtimeState !== "connected" || !connection) throw new Error("Discord 봇이 연결된 후 송출 테스트를 실행해 주세요.");
   enqueueText(text);
   return { message: "Discord 송출 테스트를 대기열에 추가했습니다. 재생 후 아래 진단 수치를 확인해 주세요." };
 }
 
 export async function enqueueDiscordTtsSmokeMessages(messages: string[]) {
+  rejectRelayAdmission();
   if (runtimeState !== "connected" || !connection) throw new Error("Discord bot is not connected to the configured voice channel");
   messages.forEach(enqueueText);
   await new Promise<void>((resolve) => {
@@ -390,6 +539,7 @@ export async function enqueueDiscordTtsSmokeMessages(messages: string[]) {
 }
 
 export async function retryLastDiscordTtsMessage() {
+  rejectRelayAdmission();
   const failed = history.find(item => item.status === "failed");
   if (failed?.paragraphBatchId) throw new Error("원고의 실패 문단은 문단 제어 패널에서 전체 문단 재송출을 확인해 주세요.");
   if (runtimeState !== "connected") {
@@ -436,20 +586,40 @@ function installListeners() {
   if (!playerListenerInstalled) {
     playerListenerInstalled = true;
     player.on("error", error => {
+      if (relayLease && error.resource === relayLease.audio?.resource) {
+        terminateRelay(relayLease, "error", "Discord relay player failed.");
+        return;
+      }
+      if (error.resource && relayResources.has(error.resource)) return;
       lastErrorCode = "voice_playback_failed";
       lastError = `Discord 오디오 player 오류: ${error.message.slice(0, 220)}`;
+    });
+    player.on("stateChange", (oldState, newState) => {
+      const lease = relayLease;
+      if (lease && !lease.retirement && lease.audio?.resource && oldState.status !== AudioPlayerStatus.Idle && oldState.resource === lease.audio.resource
+        && (newState.status === AudioPlayerStatus.Idle || newState.resource !== lease.audio.resource || ["paused", "autopaused"].includes(newState.status))) {
+        terminateRelay(lease, "error", "Discord relay playback was interrupted.");
+      }
     });
   }
   if (listenersInstalled) return;
   listenersInstalled = true;
   client.on("messageCreate", (message) => {
-    if (runtimeState !== "connected") return;
+    if (runtimeState !== "connected" || relayLease) return;
     if (!message.guildId || message.guildId !== config.guildId) return;
     if (message.channelId !== config.textChannelId) return;
     if (message.author.bot || message.author.id !== config.allowedUserId) return;
     enqueueText(message.content);
   });
   client.on("error", (error) => {
+    if (relayLease) {
+      relayConnectionFailed = true;
+      terminateRelay(relayLease, "error", "Discord relay bot connection failed.");
+      runtimeState = "error";
+      lastErrorCode = "connection_unavailable";
+      lastError = "Discord relay bot connection failed.";
+      return;
+    }
     runtimeState = "error";
     lastError = error.message;
   });
@@ -521,11 +691,20 @@ async function startDiscordTtsBotInternal() {
     // Discord voice can emit networking errors during IP discovery, before the
     // connection reaches Ready. Register handlers immediately so a closed UDP
     // discovery socket never becomes an unhandled EventEmitter error.
+    const monitoredConnection = connection;
     connection.on("stateChange", (_oldState, newState) => {
+      if (connection !== monitoredConnection || generation !== queueGeneration) return;
       recordVoiceSnapshot(newState);
+      const relaying = Boolean(relayLease);
+      if (relayLease && newState.status !== VoiceConnectionStatus.Ready) {
+        relayConnectionFailed = true;
+        terminateRelay(relayLease, "error", "Discord relay lost its ready connection.");
+      }
       if (newState.status === VoiceConnectionStatus.Disconnected) {
-        scheduleVoiceRecovery(new Error("Discord voice connection disconnected"));
+        if (relaying) runtimeState = "error";
+        else scheduleVoiceRecovery(new Error("Discord voice connection disconnected"));
       } else if (newState.status === VoiceConnectionStatus.Ready) {
+        if (relayConnectionFailed) return;
         if (recoveryTimer) clearTimeout(recoveryTimer);
         recoveryTimer = undefined;
         recoveryAttempts = 0;
@@ -538,7 +717,12 @@ async function startDiscordTtsBotInternal() {
       }
     });
     connection.on("error", (error) => {
-      scheduleVoiceRecovery(error);
+      if (connection !== monitoredConnection || generation !== queueGeneration) return;
+      if (relayLease) {
+        relayConnectionFailed = true;
+        terminateRelay(relayLease, "error", "Discord relay lost its ready connection.");
+        runtimeState = "error";
+      } else scheduleVoiceRecovery(error);
     });
     await entersState(connection, VoiceConnectionStatus.Ready, 30_000);
     if (generation !== queueGeneration) return getDiscordBotStatus();
@@ -596,6 +780,7 @@ async function startDiscordTtsBotInternal() {
 }
 
 export function startDiscordTtsBot() {
+  if (relayLease) return Promise.reject(new TRPCError({ code: "CONFLICT", message: "Stop the OpenAI Discord relay before starting or reconnecting the bot." }));
   if (channelSaving) return Promise.reject(new TRPCError({ code: "CONFLICT", message: "채널 설정 저장이 끝난 뒤 Start bot을 눌러 주세요." }));
   if (startupPromise) return startupPromise;
   startupPromise = startDiscordTtsBotInternal();
@@ -607,6 +792,8 @@ export function startDiscordTtsBot() {
 }
 
 export async function stopDiscordTtsBot() {
+  const retiringRelay = relayLease;
+  if (retiringRelay) terminateRelay(retiringRelay, "stopped", "Discord relay stopped with the bot.");
   queueGeneration += 1;
   player.stop(true);
   for (const batch of Array.from(paragraphBatches.values())) {
@@ -627,13 +814,16 @@ export async function stopDiscordTtsBot() {
   connection?.destroy();
   connection = undefined;
   await retireDiscordClient();
+  if (retiringRelay?.retirement) await retiringRelay.retirement;
   started = false;
+  relayConnectionFailed = false;
   runtimeState = "stopped";
   connectionStage = "stopped";
   return getDiscordBotStatus();
 }
 
 export function pauseDiscordTtsBot() {
+  if (relayLease) terminateRelay(relayLease, "stopped", "Discord relay stopped because the bot was paused.");
   if (runtimeState === "connected" || runtimeState === "starting") runtimeState = "paused";
   return getDiscordBotStatus();
 }
@@ -665,6 +855,8 @@ export function getDiscordBotStatus(): BotStatus & { tts: ReturnType<typeof getD
 }
 
 export function resetDiscordBotForTests() {
+  if (relayLease) terminateRelay(relayLease, "stopped", "Discord relay runtime was reset.");
+  queueGeneration += 1;
   queue.length = 0;
   history.length = 0;
   paragraphBatches.clear();

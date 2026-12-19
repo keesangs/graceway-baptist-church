@@ -2,7 +2,7 @@
 
 ## Scope and entry point
 
-The administrator-only panel is inside `/admin/discord-tts`, above the existing Discord controls. It translates microphone/mixer speech into English audio and captions using `gpt-realtime-translate`. This release plays English audio **in the operator’s browser only**. It does not send that audio to Discord or distribute it to congregation members.
+The administrator-only panel is inside `/admin/discord-tts`, above the existing Discord controls. It translates microphone/mixer speech into English audio and captions using `gpt-realtime-translate`. **Browser only** remains the default. The operator can explicitly select **Send English audio to Discord** to forward OpenAI's returned audio through the existing bot and configured voice channel.
 
 DeepInfra Inworld, saved Dennis voice/rate/temperature, channel preferences, buffered Opus and the prepared-transcript workflow are separate and unchanged. Prepared paragraphs still require an explicit operator click for each next paragraph. The OpenAI model does not provide the existing Dennis voice picker or free-text translation prompts.
 
@@ -17,13 +17,25 @@ DeepInfra Inworld, saved Dennis voice/rate/temperature, channel preferences, buf
 
 Avoid feeding the English output back into the Korean input. Before any congregation use, check theology, Scripture references, proper names, pauses and practical delay with a bilingual listener. The browser cap includes connection setup; it is **not** a provider-enforced spending limit. Configure account-level usage controls with OpenAI as appropriate.
 
+## Optional English audio to Discord
+
+1. Keep this administrator page open in a foreground HTTPS tab. In the existing Discord runtime controls below, start the existing bot if needed and wait for **Connected** with an empty queue. Do not start another bot or change channel IDs for this feature.
+2. Select **Translation output → Send English audio to Discord**. Acknowledge the updated paid-processing and Discord-broadcast consent; changing output resets this acknowledgement.
+3. Select the Korean microphone/mixer input and click **Start translation trial**. Discord reserves the existing player before microphone/provider startup. If disconnected or busy, no translation session starts; finish existing playback first.
+4. Watch the separate **Discord** relay status. **Buffering** waits for a short jitter buffer; **streaming** indicates server playback, not proof that listeners hear it. The local audio control remains an English monitor. Use headphones; a separate listener/device should join the existing voice channel for comparison.
+5. Click **Stop translation** to stop both paths and release the player. You can then use prepared paragraphs and normal Discord text again. The first integration still stops at120seconds, on hidden page/navigation/unmount, network/encoder/voice failure or bot Pause/Stop. It is not yet a full-service-duration unattended broadcaster.
+
+OpenAI's English voice is relayed directly: no caption re-synthesis and no extra DeepInfra TTS call. Dennis, saved speaking rate0.75 and temperature preferences still apply to the existing TTS paths, not OpenAI's live voice. While broadcasting, transcript/test/retry playback is rejected and incoming Discord text is ignored rather than saved or replayed later.
+
+Relay audio uses fixed48kHz stereoPCM, ordered200ms administrator HTTP batches and one persistent isolated20ms Opus encoder/resource. Brief buffer starvation fills with silence; excessive backlog, sequence failure or prolonged starvation ends the relay rather than playing delayed speech. Buffer and silence-fill counters are diagnostic only, not receiver packet-loss or quality measurements. No automatic reconnect/resend/replay occurs. Actual live channel/listener acceptance is separate from synthetic encoder/player/UI tests.
+
 ## Credentials and data boundaries
 
 `GRACEWAY_OPENAI_API_KEY` is configured through protected project secret settings. The adapter never falls back to an unrelated sandbox `OPENAI_API_KEY`, and the permanent key is never returned to the browser. Both status and session creation require `adminProcedure`; responses use `Cache-Control: private, no-store`.
 
 The server sends a fixed request to OpenAI’s translation client-secret endpoint: model `gpt-realtime-translate`, English output and a 60-second credential-creation TTL. The credential is held in browser memory and used only for the official translation WebRTC SDP exchange. A credential’s creation TTL does not terminate an already established session. Request throttling is in memory, per administrator, with three attempts per five minutes and no overlapping request; restarting or overlapping instances can reset/bypass that process-local throttle.
 
-Input audio travels directly from browser to OpenAI over WebRTC. The website does not write audio, captions, microphone IDs, client credentials or provider bodies to its database or file storage. Recent captions are bounded to 6,000 characters in memory. The panel uses the existing `manus-no-record` UI-recording opt-out, and the development fetch recorder excludes the translation token and SDP requests. OpenAI’s own processing/retention policies still apply; this is not a zero-retention promise for the provider.
+Input audio travels directly from browser to OpenAI over WebRTC. Optional Discord mode sends only the returned English media track through the website server's bounded in-memory encoder/buffer to Discord; it does not capture Discord conversations or forward the Korean microphone track to Discord. The website does not write audio, captions, microphone IDs, client credentials or provider bodies to its database or file storage. Recent captions are bounded to6,000characters in memory. The panel uses `manus-no-record`, and development recording excludes token, SDP and relay API payloads. OpenAI's and Discord's own processing/retention policies still apply; this is not a provider zero-retention promise.
 
 ## Error handling
 
@@ -35,7 +47,7 @@ The panel now reports the failed setup step, HTTP status and only allowlisted pr
 
 To resolve exhausted credits, open [OpenAI API billing](https://platform.openai.com/account/billing) for the organization that owns this key and select **Buy credits** or **Add to credit balance**. Review the amount and auto-reload choice yourself; this website does not purchase credits or enable auto-recharge. The [official prepaid billing guide](https://help.openai.com/en/articles/8264778-what-is-prepaid-billing) states that balance updates can take a few minutes. Once the balance is available, start a new trial explicitly. Do not replace a working key merely because credits are exhausted.
 
-If a network or provider session ends, there is no automatic retry. Correct the input, permissions, billing or network, then start explicitly when ready. Do not use Discord Start/Stop/Retry to troubleshoot this browser-only trial.
+If a network or provider session ends, there is no automatic retry. Correct the input, permissions, billing or network, then start explicitly when ready. Discord Start/Stop/Retry does not fix OpenAI billing or microphone errors; use it only for the existing bot's connection state. A Discord relay failure stops the translation trial, without affecting saved voice/channel preferences.
 
 ## Implementation and validation
 
@@ -43,6 +55,12 @@ If a network or provider session ends, there is no automatic retry. Correct the 
 - `client/src/lib/openaiTranslationSession.ts`: media acquisition, WebRTC/data channel, captions, timers and generation-guarded cleanup.
 - `client/src/components/OpenAiTranslationTrial.tsx`: consent, device selection, Start/Stop, status, captions and blocked-play recovery.
 - `server/openai-translation-{api,client,ui,privacy}.test.ts`: synthetic provider/media/UI/privacy regression coverage. No unit test sends worship audio or starts a Discord bot.
+
+- `client/src/lib/openaiDiscordRelay.ts` and `client/public/openai-discord-capture.js`: remote-track-only capture, fixed PCM batches, ordered bounded upload and generation-guarded cleanup.
+- `server/openaiDiscordAudio.ts`, `server/openaiDiscordIngress.ts`, existing `server/discordBot.ts` and relay router procedures: continuous isolated Opus encoder/player reservation, narrow HTTP envelope, owned sessions and bounded teardown.
+- `server/openai-discord-{api,audio,client,ingress,runtime,ui}.test.ts`: persistent relay authorization, sequence/rate bounds, continuous playback, conflicts, cancellation, capture and rendered UI tests.
+
+December19 validation passed TypeScript and production build. The full run covered95files/606tests:605passed and one pre-existing external Google Drive newsletter test timed out; all3tests in that file passed on a focused retry without source or timeout changes. All new relay tests passed. Synthetic desktop/mobile browser checks used the real AudioWorklet, four ordered200ms batches per viewport, Stop and no horizontal overflow. An independently bundled production-ESM worker produced20individual20ms Opus packets through one resource. These checks used no real provider or bot and do not confirm live Discord audibility, delay or listener quality. Complete the short operator/listener comparison after deployment before congregation use.
 
 Actual project credential creation was checked on December 16, 2026: HTTP 200 with the requested model/English target and a short-lived credential. No audio was sent. This verifies token access **only**, not WebRTC interoperability, Korean interpretation quality or listener audio. Desktop/mobile visual QA uses a separately labeled synthetic fixture, not a forged administrator login or production data. Final operator microphone and bilingual listening remain acceptance steps.
 

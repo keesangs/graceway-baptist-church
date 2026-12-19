@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { trpc } from "@/lib/trpc";
+import { OpenaiDiscordRelay } from "@/lib/openaiDiscordRelay";
+import type { RelaySnapshot } from "@shared/openaiDiscordRelay";
 import {
   OpenaiTranslationSession,
   PILOT_MAX_SECONDS,
@@ -45,6 +47,32 @@ export default function OpenAiTranslationTrial() {
   });
   const mutationRef = useRef(mutation);
   mutationRef.current = mutation;
+  const beginRelay = trpc.openaiTranslation.beginRelay.useMutation({
+    retry: false,
+  });
+  const appendRelay = trpc.openaiTranslation.appendRelay.useMutation({
+    retry: false,
+  });
+  const stopRelay = trpc.openaiTranslation.stopRelay.useMutation({
+    retry: false,
+  });
+  const relayApi = useRef({ beginRelay, appendRelay, stopRelay });
+  relayApi.current = { beginRelay, appendRelay, stopRelay };
+  const relay = useRef<OpenaiDiscordRelay | null>(null);
+  const [broadcast, setBroadcast] = useState(false);
+  const broadcasting = useRef(false);
+  const [starting, setStarting] = useState(false);
+  const startGuard = useRef(false);
+  const startGeneration = useRef(0);
+  const [relayFailure, setRelayFailure] = useState("");
+  const [relayState, setRelayState] = useState<RelaySnapshot>({
+    sessionId: null,
+    phase: "idle",
+    message: "Discord broadcast is off.",
+    bufferedMs: 0,
+    silenceFrames: 0,
+    receivedBatches: 0,
+  });
   const controller = useRef<OpenaiTranslationSession | null>(null);
   const audio = useRef<HTMLAudioElement | null>(null);
   const [state, setState] = useState<TrialState>({
@@ -60,7 +88,65 @@ export default function OpenAiTranslationTrial() {
   const [blocked, setBlocked] = useState(false);
   const [hasAudio, setHasAudio] = useState(false);
   const [supported, setSupported] = useState(false);
-  const busy = state.phase === "starting" || state.phase === "live";
+  const busy = starting || state.phase === "starting" || state.phase === "live";
+  const serverRelay = trpc.openaiTranslation.relayStatus.useQuery(undefined, {
+    enabled: broadcast && busy,
+    refetchInterval: 1000,
+    retry: false,
+  });
+  useEffect(() => {
+    if (!broadcast || !busy || !relayState.sessionId) return;
+    if (
+      serverRelay.error ||
+      (serverRelay.data?.sessionId === relayState.sessionId &&
+        ["error", "stopped"].includes(serverRelay.data.phase))
+    ) {
+      setRelayFailure(
+        "Discord broadcast ended. Check the existing bot and start a new trial explicitly."
+      );
+      stopAll("Translation stopped because Discord broadcast ended.");
+    }
+  }, [
+    serverRelay.data,
+    serverRelay.error,
+    broadcast,
+    busy,
+    relayState.sessionId,
+  ]);
+
+  function stopAll(message?: string) {
+    startGeneration.current += 1;
+    startGuard.current = false;
+    setStarting(false);
+    relay.current?.stop();
+    controller.current?.stop(message);
+  }
+  async function startTrial() {
+    if (startGuard.current || busy || !consent || !status.data?.configured)
+      return;
+    startGuard.current = true;
+    setStarting(true);
+    setRelayFailure("");
+    const generation = ++startGeneration.current;
+    broadcasting.current = broadcast;
+    try {
+      if (broadcast) await relay.current?.start();
+      if (generation !== startGeneration.current) return;
+      await controller.current?.start(input);
+    } catch {
+      if (generation === startGeneration.current) {
+        setRelayFailure(
+          "Discord broadcast could not start. Start the existing bot, wait for Connected with an empty queue, and try again."
+        );
+        relay.current?.stop();
+      }
+    } finally {
+      if (generation === startGeneration.current) {
+        startGuard.current = false;
+        setStarting(false);
+      }
+    }
+  }
 
   async function refreshInputs() {
     try {
@@ -88,11 +174,53 @@ export default function OpenAiTranslationTrial() {
       )
     );
     void refreshInputs();
+    relay.current = new OpenaiDiscordRelay({
+      begin: sessionId =>
+        relayApi.current.beginRelay.mutateAsync({
+          sessionId,
+          acknowledgeDiscordBroadcast: true,
+        }),
+      append: (sessionId, sequence, pcmBase64) =>
+        relayApi.current.appendRelay.mutateAsync({
+          sessionId,
+          sequence,
+          pcmBase64,
+        }),
+      stop: sessionId => relayApi.current.stopRelay.mutateAsync({ sessionId }),
+      onState: next => {
+        if (!disposed) setRelayState(next);
+      },
+      onError: () => {
+        if (!disposed) {
+          setRelayFailure(
+            "Discord audio relay failed. Translation was stopped; nothing will replay automatically."
+          );
+          startGeneration.current += 1;
+          startGuard.current = false;
+          setStarting(false);
+          controller.current?.stop(
+            "Translation stopped because the Discord audio relay failed."
+          );
+        }
+      },
+    });
     controller.current = new OpenaiTranslationSession({
       createSession: () =>
         mutationRef.current.mutateAsync({ acknowledgeAudioProcessing: true }),
       onState: next => {
-        if (!disposed) setState(next);
+        if (!disposed) {
+          setState(
+            broadcasting.current && next.phase === "live"
+              ? {
+                  ...next,
+                  message:
+                    "OpenAI connected. English audio is monitored here; check the Discord relay status below.",
+                }
+              : next
+          );
+          if (next.phase === "error" || next.phase === "stopped")
+            relay.current?.stop();
+        }
       },
       onCaptions: next => {
         if (!disposed) setCaption(next);
@@ -106,6 +234,17 @@ export default function OpenAiTranslationTrial() {
           setHasAudio(Boolean(stream));
           setBlocked(false);
         }
+        if (stream && broadcasting.current)
+          void relay.current?.attach(stream).catch(() => {
+            if (!disposed) {
+              setRelayFailure(
+                "The browser could not forward English audio to Discord. Translation was stopped."
+              );
+              stopAll(
+                "Translation stopped because Discord audio capture failed."
+              );
+            }
+          });
         if (stream)
           void element.play().catch(() => {
             if (!disposed && element.srcObject === stream) setBlocked(true);
@@ -113,9 +252,7 @@ export default function OpenAiTranslationTrial() {
       },
     });
     const stopOnLeave = () =>
-      controller.current?.stop(
-        "Trial stopped because this page is no longer active."
-      );
+      stopAll("Trial stopped because this page is no longer active.");
     const stopOnHidden = () => {
       if (document.visibilityState === "hidden") stopOnLeave();
     };
@@ -123,8 +260,11 @@ export default function OpenAiTranslationTrial() {
     document.addEventListener("visibilitychange", stopOnHidden);
     return () => {
       disposed = true;
+      startGeneration.current += 1;
       window.removeEventListener("pagehide", stopOnLeave);
       document.removeEventListener("visibilitychange", stopOnHidden);
+      relay.current?.dispose();
+      relay.current = null;
       controller.current?.dispose();
       controller.current = null;
     };
@@ -147,10 +287,15 @@ export default function OpenAiTranslationTrial() {
       </CardHeader>
       <CardContent className="space-y-5">
         <div className="rounded-lg border border-sky-200 bg-sky-50 p-4 text-sm text-[#17324D]">
-          <strong>Browser only · Not sent to Discord</strong>
+          <strong>
+            {broadcast
+              ? "English audio → Existing Discord voice channel"
+              : "Browser only · Not sent to Discord"}
+          </strong>
           <p className="mt-1">
-            This first trial does not change the Discord bot, DeepInfra voice,
-            saved settings, or prepared transcript controls.
+            {broadcast
+              ? "OpenAI's English audio is sent directly through the existing connected bot. No second TTS request. Transcript playback and live Discord text are unavailable during broadcast; text is not queued for later."
+              : "This trial does not change the Discord bot, DeepInfra voice, saved settings, or prepared transcript controls."}
           </p>
           <p className="mt-2">
             Use headphones and select the microphone or USB sound-mixer input
@@ -158,6 +303,33 @@ export default function OpenAiTranslationTrial() {
             automatically. Switching tabs or leaving this page stops the trial.
           </p>
         </div>
+        <label
+          className="block text-sm font-semibold text-[#17324D]"
+          htmlFor="translation-output"
+        >
+          Translation output
+          <select
+            id="translation-output"
+            value={broadcast ? "discord" : "browser"}
+            disabled={busy}
+            onChange={event => {
+              setBroadcast(event.target.value === "discord");
+              setConsent(false);
+            }}
+            className="mt-2 block w-full rounded-md border border-[#DCE4E7] bg-white p-2.5 text-sm font-normal"
+          >
+            <option value="browser">Browser only (default)</option>
+            <option value="discord">Send English audio to Discord</option>
+          </select>
+        </label>
+        {broadcast && (
+          <p className="text-sm text-[#17324D]">
+            First start the existing Discord bot below and wait for Connected
+            with an empty queue. This option does not start or reconnect the
+            bot. Dennis and speaking-rate preferences are unchanged; OpenAI
+            supplies this live voice.
+          </p>
+        )}
         <div className="grid min-w-0 gap-3 sm:grid-cols-[1fr_auto] sm:items-end">
           <label
             className="min-w-0 text-sm font-semibold text-[#17324D]"
@@ -205,7 +377,11 @@ export default function OpenAiTranslationTrial() {
           />
           <span>
             I agree to send this microphone audio to OpenAI for a paid
-            translation trial.
+            translation trial
+            {broadcast
+              ? ", and broadcast the English audio to the configured Discord voice channel"
+              : ""}
+            .
             <span className="mt-1 block text-xs text-[#607A91]">
               The website does not save audio or captions. OpenAI’s processing
               policies apply. Published rate: $0.034 per audio minute. This
@@ -238,16 +414,13 @@ export default function OpenAiTranslationTrial() {
         )}
         <div className="flex flex-wrap items-center gap-3">
           <Button
-            onClick={() => {
-              if (consent && status.data?.configured)
-                void controller.current?.start(input);
-            }}
+            onClick={() => void startTrial()}
             disabled={
               busy || !consent || !supported || !status.data?.configured
             }
             className="bg-[#17324D] text-white hover:bg-[#245170]"
           >
-            {state.phase === "starting" ? (
+            {starting || state.phase === "starting" ? (
               <Loader2 className="animate-spin" size={16} />
             ) : (
               <Mic size={16} />
@@ -256,7 +429,7 @@ export default function OpenAiTranslationTrial() {
           </Button>
           <Button
             variant="outline"
-            onClick={() => controller.current?.stop()}
+            onClick={() => stopAll()}
             disabled={!busy}
             className="border-red-200 text-red-800"
           >
@@ -277,6 +450,28 @@ export default function OpenAiTranslationTrial() {
           <strong className="capitalize">{state.phase}</strong> ·{" "}
           {state.message}
         </div>
+        {broadcast && (
+          <section
+            aria-label="Discord translation relay"
+            className="rounded-lg border border-[#DCE4E7] bg-[#F4F6F7] p-3 text-sm text-[#17324D]"
+          >
+            <strong>Discord: {relayState.phase}</strong> · {relayState.message}
+            <p className="mt-1 text-xs">
+              Buffer: {Math.round(relayState.bufferedMs)}ms · Silence fill
+              frames: {relayState.silenceFrames} · Audio batches:{" "}
+              {relayState.receivedBatches}. These are server delivery counters,
+              not a listener-quality guarantee.
+            </p>
+          </section>
+        )}
+        {relayFailure && (
+          <p
+            role="alert"
+            className="rounded-lg bg-red-50 p-3 text-sm text-red-800"
+          >
+            {relayFailure}
+          </p>
+        )}
         {state.phase === "error" && state.diagnostic && (
           <div
             aria-label="Translation connection details"
@@ -327,7 +522,10 @@ export default function OpenAiTranslationTrial() {
         </section>
         <div className="space-y-2">
           <p className="text-sm font-semibold text-[#17324D]">
-            English audio · This browser only
+            English audio ·{" "}
+            {broadcast
+              ? "Local monitor (also sent to Discord)"
+              : "This browser only"}
           </p>
           <audio
             ref={audio}

@@ -10,10 +10,20 @@ import {
 } from "@testing-library/react";
 import OpenAiTranslationTrial from "../client/src/components/OpenAiTranslationTrial";
 
-const mocks = vi.hoisted(() => ({ configured: true, mutateAsync: vi.fn() }));
+const mocks = vi.hoisted(() => ({
+  configured: true,
+  mutateAsync: vi.fn(),
+  begin: vi.fn(),
+  append: vi.fn(),
+  stop: vi.fn(),
+}));
 vi.mock("@/lib/trpc", () => ({
   trpc: {
     openaiTranslation: {
+      beginRelay: { useMutation: () => ({ mutateAsync: mocks.begin }) },
+      appendRelay: { useMutation: () => ({ mutateAsync: mocks.append }) },
+      stopRelay: { useMutation: () => ({ mutateAsync: mocks.stop }) },
+      relayStatus: { useQuery: () => ({ data: undefined, error: null }) },
       status: {
         useQuery: () => ({
           data: { configured: mocks.configured },
@@ -62,6 +72,9 @@ beforeEach(() => {
   vi.stubGlobal("isSecureContext", true);
   vi.stubGlobal("RTCPeerConnection", Peer);
   mocks.configured = true;
+  mocks.begin.mockReset();
+  mocks.append.mockReset();
+  mocks.stop.mockReset();
   mocks.mutateAsync.mockReset().mockImplementation(async () => ({
     clientSecret: "ek_synthetic",
     expiresAt: Date.now() / 1000 + 60,
