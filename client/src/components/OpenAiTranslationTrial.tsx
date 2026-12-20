@@ -14,7 +14,11 @@ import {
   PILOT_MAX_SECONDS,
   type TrialState,
   type TrialStage,
+  type TranslationAudioDiagnostics,
 } from "@/lib/openaiTranslationSession";
+import OpenaiAudioDiagnostics, {
+  EMPTY_AUDIO_DIAGNOSTICS,
+} from "@/components/OpenaiAudioDiagnostics";
 import { Button } from "@/components/ui/button";
 import {
   Card,
@@ -98,6 +102,10 @@ export default function OpenAiTranslationTrial() {
   const [blocked, setBlocked] = useState(false);
   const [hasAudio, setHasAudio] = useState(false);
   const [supported, setSupported] = useState(false);
+  const [audioDiagnostics, setAudioDiagnostics] =
+    useState<TranslationAudioDiagnostics>(EMPTY_AUDIO_DIAGNOSTICS);
+  const [microphoneChecking, setMicrophoneChecking] = useState(false);
+  const microphoneCheckingRef = useRef(false);
   const busy = starting || state.phase === "starting" || state.phase === "live";
   const configurationAuthLost =
     status.error?.data?.code === "FORBIDDEN" ||
@@ -145,6 +153,7 @@ export default function OpenAiTranslationTrial() {
   async function startTrial() {
     if (
       startGuard.current ||
+      microphoneCheckingRef.current ||
       busy ||
       !consent ||
       status.error ||
@@ -256,6 +265,9 @@ export default function OpenAiTranslationTrial() {
       },
       onCaptions: next => {
         if (!disposed) setCaption(next);
+      },
+      onDiagnostics: next => {
+        if (!disposed) setAudioDiagnostics(next);
       },
       onAudio: stream => {
         const element = audio.current;
@@ -372,7 +384,7 @@ export default function OpenAiTranslationTrial() {
               id="translation-input"
               value={input}
               onChange={event => setInput(event.target.value)}
-              disabled={busy}
+              disabled={busy || microphoneChecking}
               className="mt-2 block w-full min-w-0 rounded-md border border-[#DCE4E7] bg-white p-2.5 text-sm font-normal focus:outline-none focus:ring-2 focus:ring-[#2F6F9F]"
             >
               <option value="">Default microphone</option>
@@ -391,7 +403,7 @@ export default function OpenAiTranslationTrial() {
           <Button
             variant="outline"
             onClick={() => void refreshInputs()}
-            disabled={busy || !supported}
+            disabled={busy || microphoneChecking || !supported}
           >
             <RefreshCw size={16} /> Refresh inputs
           </Button>
@@ -399,6 +411,17 @@ export default function OpenAiTranslationTrial() {
         {deviceMessage && (
           <p className="text-xs text-[#607A91]">{deviceMessage}</p>
         )}
+        <OpenaiAudioDiagnostics
+          inputDeviceId={input}
+          translationBusy={busy}
+          translationElapsed={state.elapsedSeconds}
+          captionPresent={caption.length > 0}
+          diagnostics={audioDiagnostics}
+          onCheckingChange={checking => {
+            microphoneCheckingRef.current = checking;
+            setMicrophoneChecking(checking);
+          }}
+        />
         <label className="flex cursor-pointer items-start gap-3 rounded-lg border border-[#DCE4E7] p-4 text-sm text-[#17324D]">
           <input
             type="checkbox"
@@ -466,6 +489,7 @@ export default function OpenAiTranslationTrial() {
             onClick={() => void startTrial()}
             disabled={
               busy ||
+              microphoneChecking ||
               !consent ||
               !supported ||
               !!status.error ||

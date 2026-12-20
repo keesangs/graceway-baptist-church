@@ -3,6 +3,12 @@ import {
   TRANSLATION_DURATION_LABEL,
   TRANSLATION_START_LIMIT_MESSAGE,
 } from "@shared/openaiTranslationPolicy";
+import {
+  TranslationAudioStatsSampler,
+  unknownAudioDiagnostics,
+  type TranslationAudioDiagnostics,
+} from "./openaiTranslationDiagnostics";
+export type { TranslationAudioDiagnostics } from "./openaiTranslationDiagnostics";
 
 export type TranslationCredential = {
   clientSecret: string;
@@ -190,6 +196,12 @@ export class OpenaiTranslationSession {
   private cap: ReturnType<typeof setTimeout> | null = null;
   private tick: ReturnType<typeof setInterval> | null = null;
   private captions = "";
+  private audioDiagnostics = unknownAudioDiagnostics();
+  private diagnosticsOwner: {
+    id: number;
+    busy: boolean;
+    sampler: TranslationAudioStatsSampler;
+  } | null = null;
   private state: TrialState = {
     phase: "idle",
     message: "Ready for a browser-only trial.",
@@ -202,19 +214,81 @@ export class OpenaiTranslationSession {
       onState: (state: TrialState) => void;
       onCaptions: (text: string) => void;
       onAudio: (stream: MediaStream | null) => void;
+      onDiagnostics?: (value: TranslationAudioDiagnostics) => void;
     }
   ) {}
 
   private current(id: number) {
     return this.active && this.generation === id;
   }
+  private publishAudioDiagnostics() {
+    try {
+      this.callbacks.onDiagnostics?.({ ...this.audioDiagnostics });
+    } catch {
+      /* Optional diagnostics consumers must never interrupt media or cleanup. */
+    }
+  }
+  private microphoneFlags() {
+    let microphoneEnabled: boolean | null = null;
+    let microphoneMuted: boolean | null = null;
+    try {
+      const tracks = this.input?.getAudioTracks() ?? [];
+      if (tracks.length) {
+        if (tracks.every(track => typeof track.enabled === "boolean"))
+          microphoneEnabled = tracks.some(track => track.enabled);
+        if (tracks.every(track => typeof track.muted === "boolean"))
+          microphoneMuted = tracks.every(track => track.muted);
+      }
+    } catch {
+      /* Track inspection is best-effort, including during browser teardown. */
+    }
+    return { microphoneEnabled, microphoneMuted };
+  }
+  private async sampleAudioDiagnostics(id: number) {
+    const owner = this.diagnosticsOwner;
+    if (!owner || owner.id !== id || !this.current(id)) return;
+    this.audioDiagnostics = {
+      ...this.audioDiagnostics,
+      ...this.microphoneFlags(),
+    };
+    this.publishAudioDiagnostics();
+    if (owner.busy || !this.current(id) || this.diagnosticsOwner !== owner)
+      return;
+    owner.busy = true;
+    try {
+      const peer = this.peer;
+      const report =
+        peer && typeof peer.getStats === "function"
+          ? await peer.getStats()
+          : null;
+      if (!this.current(id) || this.diagnosticsOwner !== owner) return;
+      this.audioDiagnostics = {
+        ...owner.sampler.read(report),
+        ...this.microphoneFlags(),
+      };
+      this.publishAudioDiagnostics();
+    } catch {
+      if (!this.current(id) || this.diagnosticsOwner !== owner) return;
+      owner.sampler.reset();
+      this.audioDiagnostics = {
+        ...unknownAudioDiagnostics(),
+        ...this.microphoneFlags(),
+      };
+      this.publishAudioDiagnostics();
+    } finally {
+      // An old promise cannot clear a subsequent session's in-flight ownership.
+      if (this.diagnosticsOwner === owner) owner.busy = false;
+    }
+  }
   private publish(phase: TrialState["phase"], message: string) {
     this.state = { ...this.state, phase, message };
     this.callbacks.onState({ ...this.state });
   }
   private finish(phase: "stopped" | "error", message: string, notify = true) {
-    this.generation += 1;
+    const id = ++this.generation;
     this.active = false;
+    this.diagnosticsOwner?.sampler.reset();
+    this.diagnosticsOwner = null;
     if (this.deadline) clearTimeout(this.deadline);
     if (this.cap) clearTimeout(this.cap);
     if (this.tick) clearInterval(this.tick);
@@ -239,7 +313,8 @@ export class OpenaiTranslationSession {
     stopTracks(this.output);
     this.input = this.output = null;
     this.callbacks.onAudio(null);
-    if (notify) this.publish(phase, message);
+    // A cleanup consumer may synchronously start a new session; it owns state now.
+    if (notify && this.generation === id) this.publish(phase, message);
   }
   stop(
     message = "Trial stopped. Microphone and translation connection are closed."
@@ -254,14 +329,24 @@ export class OpenaiTranslationSession {
     if (this.active) return;
     this.active = true;
     const id = ++this.generation;
+    this.audioDiagnostics = unknownAudioDiagnostics();
+    this.diagnosticsOwner = {
+      id,
+      busy: false,
+      sampler: new TranslationAudioStatsSampler(),
+    };
+    this.publishAudioDiagnostics();
+    if (!this.current(id)) return;
     this.state = {
       phase: "starting",
       message: "Requesting microphone access…",
       elapsedSeconds: 0,
     };
     this.callbacks.onState({ ...this.state });
+    if (!this.current(id)) return;
     this.captions = "";
     this.callbacks.onCaptions("");
+    if (!this.current(id)) return;
     this.abort = new AbortController();
     const signal = this.abort.signal;
     const started = Date.now();
@@ -272,6 +357,8 @@ export class OpenaiTranslationSession {
         Math.floor((Date.now() - started) / 1000)
       );
       this.callbacks.onState({ ...this.state });
+      if (this.current(id) && this.callbacks.onDiagnostics)
+        void this.sampleAudioDiagnostics(id);
     }, 1000);
     this.cap = setTimeout(() => {
       if (this.current(id))
@@ -325,6 +412,7 @@ export class OpenaiTranslationSession {
         "starting",
         "Creating a short-lived OpenAI translation connection…"
       );
+      if (!this.current(id)) return;
       stage = "credential";
       const credential = await this.callbacks.createSession();
       if (!this.current(id)) return;
@@ -423,6 +511,7 @@ export class OpenaiTranslationSession {
       if (!this.current(id)) return;
       stage = "sdp_exchange";
       this.publish("starting", "Connecting browser audio to OpenAI…");
+      if (!this.current(id)) return;
       const response = await fetch(CALLS_URL, {
         method: "POST",
         headers: {
