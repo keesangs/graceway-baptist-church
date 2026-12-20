@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from "react";
 import { trpc } from "@/lib/trpc";
+import type { RelayTransportStats } from "@/lib/openaiDiscordRelay";
 import {
-  OpenaiDiscordRelay,
-  type RelayTransportStats,
-} from "@/lib/openaiDiscordRelay";
+  OpenaiDiscordRecovery,
+  type DiscordRecoveryState,
+} from "@/lib/openaiDiscordRecovery";
 import type { RelaySnapshot } from "@shared/openaiDiscordRelay";
 import {
   TRANSLATION_MAX_START_REQUESTS,
@@ -67,7 +68,12 @@ export default function OpenAiTranslationTrial() {
   const relayClient = trpc.useUtils().client;
   const relayApi = useRef(relayClient.openaiTranslation);
   relayApi.current = relayClient.openaiTranslation;
-  const relay = useRef<OpenaiDiscordRelay | null>(null);
+  const relay = useRef<OpenaiDiscordRecovery | null>(null);
+  const [autoRecover, setAutoRecover] = useState(true);
+  const [recovery, setRecovery] = useState<DiscordRecoveryState>({
+    phase: "off",
+    attempts: 0,
+  });
   const [broadcast, setBroadcast] = useState(false);
   const broadcasting = useRef(false);
   const [starting, setStarting] = useState(false);
@@ -117,31 +123,14 @@ export default function OpenAiTranslationTrial() {
       );
   }, [configurationAuthLost, busy]);
   const serverRelay = trpc.openaiTranslation.relayStatus.useQuery(undefined, {
-    enabled: broadcast && busy,
+    enabled: broadcast && busy && recovery.phase === "off",
     refetchInterval: 1000,
     retry: false,
   });
   useEffect(() => {
-    if (!broadcast || !busy || !relayState.sessionId) return;
-    if (
-      serverRelay.error ||
-      (serverRelay.data?.sessionId === relayState.sessionId &&
-        ["error", "stopped"].includes(serverRelay.data.phase))
-    ) {
-      setRelayFailure(
-        serverRelay.error
-          ? "Could not verify Discord relay status. Translation stopped safely; check the connection and start a new trial explicitly."
-          : "Discord broadcast ended. Check the existing bot and start a new trial explicitly."
-      );
-      stopAll("Translation stopped because Discord broadcast ended.");
-    }
-  }, [
-    serverRelay.data,
-    serverRelay.error,
-    broadcast,
-    busy,
-    relayState.sessionId,
-  ]);
+    if (broadcast && busy && recovery.phase === "off")
+      relay.current?.observe(serverRelay.data, serverRelay.error);
+  }, [serverRelay.data, serverRelay.error, broadcast, busy, recovery.phase]);
 
   function stopAll(message?: string) {
     startGeneration.current += 1;
@@ -166,7 +155,7 @@ export default function OpenAiTranslationTrial() {
     const generation = ++startGeneration.current;
     broadcasting.current = broadcast;
     try {
-      if (broadcast) await relay.current?.start();
+      if (broadcast) await relay.current?.start(autoRecover);
       if (generation !== startGeneration.current) return;
       await controller.current?.start(input);
     } catch {
@@ -210,7 +199,23 @@ export default function OpenAiTranslationTrial() {
       )
     );
     void refreshInputs();
-    relay.current = new OpenaiDiscordRelay({
+    relay.current = new OpenaiDiscordRecovery({
+      relayStatus: signal =>
+        relayApi.current.relayStatus.query(undefined, { signal }),
+      botStatus: signal =>
+        relayClient.discordTts.botStatus.query(undefined, { signal }),
+      onRecovery: next => {
+        if (!disposed) {
+          setRecovery(next);
+          if (next.phase === "disabled")
+            setRelayState(previous => ({
+              ...previous,
+              phase: "error",
+              message:
+                "Discord disabled after bounded recovery. Browser translation remains live; API usage charges continue until Stop translation.",
+            }));
+        }
+      },
       begin: sessionId =>
         relayApi.current.beginRelay.mutate({
           sessionId,
@@ -231,16 +236,13 @@ export default function OpenAiTranslationTrial() {
       onState: next => {
         if (!disposed) setRelayState(next);
       },
-      onError: () => {
+      onFatal: message => {
         if (!disposed) {
-          setRelayFailure(
-            "Discord audio relay failed. Translation was stopped; nothing will replay automatically."
-          );
-          startGeneration.current += 1;
-          startGuard.current = false;
-          setStarting(false);
-          controller.current?.stop(
-            "Translation stopped because the Discord audio relay failed."
+          setRelayFailure(message);
+          stopAll(
+            message.startsWith("Translation stopped because administrator")
+              ? message
+              : "Translation stopped because Discord broadcast ended."
           );
         }
       },
@@ -259,8 +261,7 @@ export default function OpenAiTranslationTrial() {
                 }
               : next
           );
-          if (next.phase === "error" || next.phase === "stopped")
-            relay.current?.stop();
+          relay.current?.providerState(next.phase);
         }
       },
       onCaptions: next => {
@@ -346,6 +347,11 @@ export default function OpenAiTranslationTrial() {
             stops it. Keep this device awake: browser/OS suspension can
             interrupt background audio.
           </p>
+          <p className="mt-2 text-xs">
+            OpenAI’s translation voice follows and dynamically adapts to the
+            source speaker. There is no fixed calm California male voice, custom
+            voice setting or custom prompt; Dennis settings are unchanged.
+          </p>
         </div>
         <label
           className="block text-sm font-semibold text-[#17324D]"
@@ -367,12 +373,33 @@ export default function OpenAiTranslationTrial() {
           </select>
         </label>
         {broadcast && (
-          <p className="text-sm text-[#17324D]">
-            First start the existing Discord bot below and wait for Connected
-            with an empty queue. This option does not start or reconnect the
-            bot. Dennis and speaking-rate preferences are unchanged; OpenAI
-            supplies this live voice.
-          </p>
+          <div className="space-y-2 text-sm text-[#17324D]">
+            <p>
+              First start the existing Discord bot below and wait for Connected
+              with an empty queue. This option does not start the bot or
+              override an operator Stop. An existing connection may recover
+              automatically. Dennis and speaking-rate preferences are unchanged;
+              OpenAI supplies this live voice.
+            </p>
+            <label className="flex items-start gap-2">
+              <input
+                type="checkbox"
+                checked={autoRecover}
+                disabled={busy}
+                onChange={event => setAutoRecover(event.target.checked)}
+              />
+              <span>
+                Automatically recover Discord only after an interruption
+                <span className="block text-xs text-[#607A91]">
+                  Up to 3 attempts per explicit session, with 2/4/8-second
+                  backoff and at most 60 seconds total recovery. Uses the same
+                  live OpenAI session, does not start the bot or override an
+                  operator Stop, and resumes only future audio. Gaps and failed
+                  audio are not replayed.
+                </span>
+              </span>
+            </label>
+          </div>
         )}
         <div className="grid min-w-0 gap-3 sm:grid-cols-[1fr_auto] sm:items-end">
           <label
@@ -449,7 +476,7 @@ export default function OpenAiTranslationTrial() {
               Website start limit: {TRANSLATION_MAX_START_REQUESTS} requests per
               administrator per {TRANSLATION_START_WINDOW_MS / 60_000} minutes.
               Failed or cancelled credential requests also count. No automatic
-              restart or replay.
+              OpenAI restart or replay.
             </span>
           </span>
         </label>
@@ -534,6 +561,28 @@ export default function OpenAiTranslationTrial() {
             className="rounded-lg border border-[#DCE4E7] bg-[#F4F6F7] p-3 text-sm text-[#17324D]"
           >
             <strong>Discord: {relayState.phase}</strong> · {relayState.message}
+            <p aria-label="Discord recovery" className="mt-2 text-xs">
+              Discord recovery: {recovery.phase} · Attempts: {recovery.attempts}
+              /3.
+              {[
+                "backoff",
+                "waiting",
+                "starting",
+                "resumed",
+                "disabled",
+              ].includes(recovery.phase) && (
+                <span>
+                  {" "}
+                  {recovery.phase === "disabled"
+                    ? "Discord disabled after bounded recovery; no further attempts this session. "
+                    : "Discord interruption: only future audio can resume. "}
+                  Audio during the gap was not recovered or replayed. Browser
+                  translation, captions and local monitoring remain live; OpenAI
+                  API usage charges continue until Stop translation or the
+                  OpenAI connection ends.
+                </span>
+              )}
+            </p>
             <p className="mt-1 text-xs">
               Server audio buffer: {Math.round(relayState.bufferedMs)}ms ·
               Silence fill frames: {relayState.silenceFrames} · Audio batches:{" "}
@@ -609,7 +658,11 @@ export default function OpenAiTranslationTrial() {
           <p className="text-sm font-semibold text-[#17324D]">
             English audio ·{" "}
             {broadcast
-              ? "Local monitor (also sent to Discord)"
+              ? recovery.phase === "disabled"
+                ? "Local monitor (Discord disabled)"
+                : ["backoff", "waiting", "starting"].includes(recovery.phase)
+                  ? "Local monitor (Discord interrupted)"
+                  : "Local monitor (also sent to Discord)"
               : "This browser only"}
           </p>
           <audio
@@ -640,10 +693,11 @@ export default function OpenAiTranslationTrial() {
           </Button>
         </div>
         <p className="text-xs leading-5 text-[#607A91]">
-          No automatic reconnect or replay. Speak a short Korean passage and
-          compare the English meaning, especially Bible references and
-          theological terms. A connected status confirms the transport, not
-          translation accuracy or audible playback.
+          No automatic OpenAI restart or replay. Discord-only recovery, when
+          selected before Start, never recreates the paid session. Speak a short
+          Korean passage and compare the English meaning, especially Bible
+          references and theological terms. A connected status confirms the
+          transport, not translation accuracy or audible playback.
         </p>
       </CardContent>
     </Card>

@@ -95,6 +95,7 @@ let lastError: string | null = null;
 let lastErrorCode: VoiceFailureCode | null = null;
 let runtimeState: DiscordBotRuntimeState = "stopped";
 let recoveryTimer: NodeJS.Timeout | undefined;
+let recoveryInFlight: AbortController | undefined;
 let recoveryAttempts = 0;
 let startupRetryTimer: NodeJS.Timeout | undefined;
 let startupRetryAttempts = 0;
@@ -112,7 +113,6 @@ let channelPreferencesInitialized = false;
 let channelPreferencesPromise: Promise<void> | undefined;
 let channelSaving = false;
 
-let relayConnectionFailed = false;
 type RelayLease = {
   owner: number; id: string; snapshot: RelaySnapshot; audio?: OpenaiDiscordAudio;
   beginning?: Promise<RelaySnapshot>; retirement?: Promise<void>; timer?: NodeJS.Timeout;
@@ -257,7 +257,7 @@ export function stopOpenaiDiscordRelay(userId: number, sessionId: string): Relay
 
 function canEditChannelSettings() {
   return ["stopped", "disabled"].includes(runtimeState) && !started && !connection && !startupPromise
-    && !processing && !queue.length && !recoveryTimer && !startupRetryTimer && !channelSaving && !relayLease;
+    && !processing && !queue.length && !recoveryTimer && !recoveryInFlight && !startupRetryTimer && !channelSaving && !relayLease;
 }
 
 export async function initializeDiscordChannelPreferences() {
@@ -396,35 +396,67 @@ function markError(item: HistoryItem, stage: VoiceFailureStage, error: unknown) 
   addHistory(item);
 }
 
-function scheduleVoiceRecovery(error: unknown) {
-  if (!connection || !started || recoveryTimer || relayConnectionFailed) return;
-  const detail = error instanceof Error ? error.message.replace(/\s+/g, " ").slice(0, 220) : String(error).replace(/\s+/g, " ").slice(0, 220);
+function clearVoiceRecovery() {
+  if (recoveryTimer) clearTimeout(recoveryTimer);
+  recoveryTimer = undefined;
+  const pending = recoveryInFlight;
+  recoveryInFlight = undefined;
+  pending?.abort();
+}
+
+function restoreVoiceReady() {
+  clearVoiceRecovery();
+  recoveryAttempts = 0;
+  if (runtimeState !== "paused") runtimeState = "connected";
+  lastError = null;
+  lastErrorCode = null;
+  // Relay admission required an empty text queue, and relay-time messages
+  // were discarded. Ready never restores a terminal lease or failed audio.
+  if (runtimeState === "connected") void processQueue();
+}
+
+function scheduleVoiceRecovery() {
+  if (!connection || !started || connectionStage !== "ready" || recoveryTimer || recoveryInFlight
+    || ["paused", "stopped", "disabled"].includes(runtimeState)) return;
   const attempt = recoveryAttempts + 1;
   if (attempt > 5) {
     runtimeState = "error";
     lastErrorCode = "connection_unavailable";
-    lastError = detail
-      ? `Discord 음성 연결이 복구되지 않았습니다. 재시도 버튼을 눌러 주세요. 원인: ${detail}`
-      : "Discord 음성 연결이 복구되지 않았습니다. 재시도 버튼을 눌러 주세요.";
+    lastError = "Discord 음성 연결이 복구되지 않았습니다. 재시도 버튼을 눌러 주세요.";
     return;
   }
   recoveryAttempts = attempt;
   runtimeState = "reconnecting";
   lastErrorCode = "connection_unavailable";
-  lastError = detail
-    ? `Discord 음성 연결을 자동으로 재연결하는 중입니다 (${attempt}/5). 원인: ${detail}`
-    : `Discord 음성 연결을 자동으로 재연결하는 중입니다 (${attempt}/5).`;
+  // Networking errors may contain private state; expose only bounded labels.
+  lastError = `Discord 음성 연결을 자동으로 재연결하는 중입니다 (${attempt}/5).`;
   const recoveringConnection = connection;
   const generation = queueGeneration;
   recoveryTimer = setTimeout(async () => {
     recoveryTimer = undefined;
-    if (connection !== recoveringConnection || !started || generation !== queueGeneration) return;
-    if (recoveringConnection.state.status === VoiceConnectionStatus.Ready) return;
+    if (connection !== recoveringConnection || !started || generation !== queueGeneration
+      || ["paused", "stopped", "disabled"].includes(runtimeState)) return;
+    const pending = new AbortController();
+    recoveryInFlight = pending;
+    const timeout = setTimeout(() => pending.abort(), 10_000);
+    let failed = false;
     try {
       if (!connection.rejoin()) throw new Error("Discord voice rejoin was rejected");
-      await entersState(recoveringConnection, VoiceConnectionStatus.Ready, 10_000);
-    } catch (recoveryError) {
-      if (connection === recoveringConnection && generation === queueGeneration) scheduleVoiceRecovery(recoveryError);
+      await entersState(recoveringConnection, VoiceConnectionStatus.Ready, pending.signal);
+    } catch {
+      failed = true;
+    } finally {
+      clearTimeout(timeout);
+      // Ready/Stop/reset can invalidate this wait before it settles. Never
+      // clear or schedule over a newer generation's recovery operation.
+      if (recoveryInFlight === pending) {
+        recoveryInFlight = undefined;
+        if (connection === recoveringConnection && started && generation === queueGeneration
+          && !["paused", "stopped", "disabled"].includes(runtimeState)) {
+          if (failed) scheduleVoiceRecovery();
+          else if (recoveringConnection.state.status === VoiceConnectionStatus.Ready) restoreVoiceReady();
+        }
+      }
     }
   }, Math.min(1_000 * 2 ** (attempt - 1), 16_000));
 }
@@ -612,17 +644,18 @@ function installListeners() {
     if (message.author.bot || message.author.id !== config.allowedUserId) return;
     enqueueText(message.content);
   });
-  client.on("error", (error) => {
-    if (relayLease) {
-      relayConnectionFailed = true;
-      terminateRelay(relayLease, "error", "Discord relay bot connection failed.");
+  const monitoredClient = client;
+  const generation = queueGeneration;
+  client.on("error", () => {
+    if (client !== monitoredClient || generation !== queueGeneration || !started
+      || ["stopped", "disabled"].includes(runtimeState)) return;
+    if (relayLease) terminateRelay(relayLease, "error", "Discord relay bot connection failed.");
+    if (connectionStage === "ready") scheduleVoiceRecovery();
+    else if (runtimeState !== "paused") {
       runtimeState = "error";
       lastErrorCode = "connection_unavailable";
-      lastError = "Discord relay bot connection failed.";
-      return;
+      lastError = "Discord bot connection failed.";
     }
-    runtimeState = "error";
-    lastError = error.message;
   });
 }
 
@@ -696,39 +729,27 @@ async function startDiscordTtsBotInternal() {
     connection.on("stateChange", (_oldState, newState) => {
       if (connection !== monitoredConnection || generation !== queueGeneration) return;
       recordVoiceSnapshot(newState);
-      const relaying = Boolean(relayLease);
       if (relayLease && newState.status !== VoiceConnectionStatus.Ready) {
-        relayConnectionFailed = true;
         terminateRelay(relayLease, "error", "Discord relay lost its ready connection.");
       }
       if (newState.status === VoiceConnectionStatus.Disconnected) {
-        if (relaying) runtimeState = "error";
-        else scheduleVoiceRecovery(new Error("Discord voice connection disconnected"));
+        scheduleVoiceRecovery();
       } else if (newState.status === VoiceConnectionStatus.Ready) {
-        if (relayConnectionFailed) return;
-        if (recoveryTimer) clearTimeout(recoveryTimer);
-        recoveryTimer = undefined;
-        recoveryAttempts = 0;
-        if (runtimeState !== "paused") runtimeState = "connected";
-        lastError = null;
-        lastErrorCode = null;
-        if (runtimeState === "connected") void processQueue();
+        if (!started || ["stopped", "disabled"].includes(runtimeState)) return;
+        restoreVoiceReady();
       } else if (runtimeState === "connected") {
         runtimeState = "reconnecting";
       }
     });
     connection.on("error", (error) => {
       if (connection !== monitoredConnection || generation !== queueGeneration) return;
-      if (relayLease) {
-        relayConnectionFailed = true;
-        terminateRelay(relayLease, "error", "Discord relay lost its ready connection.");
-        runtimeState = "error";
-      } else scheduleVoiceRecovery(error);
+      if (relayLease) terminateRelay(relayLease, "error", "Discord relay lost its ready connection.");
+      scheduleVoiceRecovery();
     });
     await entersState(connection, VoiceConnectionStatus.Ready, 30_000);
     if (generation !== queueGeneration) return getDiscordBotStatus();
     connection.subscribe(player);
-    runtimeState = "connected";
+    if ((runtimeState as DiscordBotRuntimeState) !== "paused") runtimeState = "connected";
     lastError = null;
     lastErrorCode = null;
     startupRetryAttempts = 0;
@@ -737,17 +758,20 @@ async function startDiscordTtsBotInternal() {
     if (generation !== queueGeneration) return getDiscordBotStatus();
     const errorMessage = error instanceof Error ? error.message : String(error);
     const wasAborted = /aborted/i.test(errorMessage);
+    const discoverySocketClosed = stage === "voice connection" && /^Cannot perform IP discovery - socket closed$/i.test(errorMessage.trim());
     const timeoutDetail = stage === "voice connection" && wasAborted ? voiceTimeoutMessage(connection?.state) : null;
     if (connection) recordVoiceSnapshot(connection.state);
     const failureSnapshot = voiceSnapshot;
     started = false;
+    clearVoiceRecovery();
     connection?.destroy();
     connection = undefined;
     // Keep the pre-destroy phase rather than replacing it with "destroyed".
     voiceSnapshot = failureSnapshot;
     await retireDiscordClient();
     if (generation !== queueGeneration) return getDiscordBotStatus();
-    runtimeState = "error";
+    const paused = (runtimeState as DiscordBotRuntimeState) === "paused";
+    runtimeState = paused ? "paused" : "error";
     const detail = (timeoutDetail ?? errorMessage).replace(/\s+/g, " ").slice(0, 300);
     const networkHint = /IP discovery|socket closed|UDP/i.test(detail)
       ? " 현재 WebDev 웹 런타임의 UDP 제한일 수 있어 Discord 봇을 고정 공인 IP의 persistent worker로 분리해야 할 수 있습니다."
@@ -766,14 +790,15 @@ async function startDiscordTtsBotInternal() {
       : stage === "text channel lookup" || stage === "voice channel lookup" || stage === "guild lookup"
         ? "configuration_invalid"
         : "unknown";
-    if (wasAborted && startupRetryAttempts < 3) {
+    if (!paused && (wasAborted || discoverySocketClosed) && startupRetryAttempts < 3) {
       startupRetryAttempts += 1;
       runtimeState = "starting";
       lastError = `${baseError} 자동 연결 재시도 중입니다 (${startupRetryAttempts}/3).`;
       if (startupRetryTimer) clearTimeout(startupRetryTimer);
       startupRetryTimer = setTimeout(() => {
         startupRetryTimer = undefined;
-        void startDiscordTtsBot().catch((retryError) => console.error("[discord-tts] automatic startup retry failed", retryError));
+        if (generation !== queueGeneration || runtimeState !== "starting") return;
+        void startDiscordTtsBot().catch(() => console.error("[discord-tts] automatic startup retry failed"));
       }, 1_500 * startupRetryAttempts);
     }
   }
@@ -806,9 +831,8 @@ export async function stopDiscordTtsBot() {
   }
   queue.length = 0;
   currentText = null;
-  if (recoveryTimer) clearTimeout(recoveryTimer);
+  clearVoiceRecovery();
   if (startupRetryTimer) clearTimeout(startupRetryTimer);
-  recoveryTimer = undefined;
   startupRetryTimer = undefined;
   recoveryAttempts = 0;
   startupRetryAttempts = 0;
@@ -817,7 +841,6 @@ export async function stopDiscordTtsBot() {
   await retireDiscordClient();
   if (retiringRelay?.retirement) await retiringRelay.retirement;
   started = false;
-  relayConnectionFailed = false;
   runtimeState = "stopped";
   connectionStage = "stopped";
   return getDiscordBotStatus();
@@ -825,7 +848,11 @@ export async function stopDiscordTtsBot() {
 
 export function pauseDiscordTtsBot() {
   if (relayLease) terminateRelay(relayLease, "stopped", "Discord relay stopped because the bot was paused.");
-  if (runtimeState === "connected" || runtimeState === "starting") runtimeState = "paused";
+  // Exhausted voice recovery still owns a started runtime; late Ready must
+  // respect Pause without changing truly stopped/disabled or startup failures.
+  if (["connected", "starting", "reconnecting"].includes(runtimeState)
+    || (started && runtimeState === "error")) runtimeState = "paused";
+  clearVoiceRecovery();
   return getDiscordBotStatus();
 }
 
@@ -858,6 +885,11 @@ export function getDiscordBotStatus(): BotStatus & { tts: ReturnType<typeof getD
 export function resetDiscordBotForTests() {
   if (relayLease) terminateRelay(relayLease, "stopped", "Discord relay runtime was reset.");
   queueGeneration += 1;
+  clearVoiceRecovery();
+  if (startupRetryTimer) clearTimeout(startupRetryTimer);
+  startupRetryTimer = undefined;
+  recoveryAttempts = 0;
+  startupRetryAttempts = 0;
   queue.length = 0;
   history.length = 0;
   paragraphBatches.clear();

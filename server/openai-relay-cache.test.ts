@@ -201,7 +201,10 @@ async function fixture() {
         });
       await pending.get(value.sequence)?.promise;
     }
-    return snapshot();
+    return {
+      ...snapshot(),
+      receivedBatches: batches.at(-1)!.sequence + 1,
+    };
   }
   const router = t.router({
     openaiTranslation: t.router({
@@ -303,7 +306,11 @@ async function fixture() {
   fireEvent.change(screen.getByLabelText("Translation output"), {
     target: { value: "discord" },
   });
-  fireEvent.click(screen.getByRole("checkbox"));
+  // These legacy cache/late-upload cases deliberately retain fail-closed mode.
+  fireEvent.click(
+    screen.getByRole("checkbox", { name: /Automatically recover/ })
+  );
+  fireEvent.click(screen.getByRole("checkbox", { name: /I agree/ }));
   await act(async () => {
     fireEvent.click(
       screen.getByRole("button", { name: "Start translation trial" })

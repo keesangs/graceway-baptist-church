@@ -8,6 +8,11 @@ const state = vi.hoisted(() => ({
   clients: [] as any[], connections: [] as any[], players: [] as any[],
   spoken: [] as string[], synthesisHold: undefined as Promise<void> | undefined,
   syntheticEncoder: false,
+  encoders: [] as any[],
+  enter: undefined as ((target: any, status: string, timeoutOrSignal: number | AbortSignal) => Promise<any>) | undefined,
+  initialVoiceStatus: "ready",
+  loginFailure: undefined as Error | undefined,
+  permissionAllowed: true,
 }));
 vi.mock("./openaiDiscordAudio", async importOriginal => {
   const actual = await importOriginal<typeof import("./openaiDiscordAudio")>();
@@ -33,7 +38,9 @@ vi.mock("./openaiDiscordAudio", async importOriginal => {
   }
   return { OpenaiDiscordAudio: class {
     constructor(options: Options) {
-      return state.syntheticEncoder ? new SyntheticEncoder(options) : new actual.OpenaiDiscordAudio(options);
+      const encoder = state.syntheticEncoder ? new SyntheticEncoder(options) : new actual.OpenaiDiscordAudio(options);
+      state.encoders.push(encoder);
+      return encoder;
     }
   } };
 });
@@ -42,9 +49,9 @@ vi.mock("discord.js", async () => {
   const { EventEmitter } = await import("node:events");
   class Client extends EventEmitter {
     user = { id: "bot", tag: "Synthetic bot" };
-    guilds = { fetch: async () => ({ id: "guild", voiceAdapterCreator: {}, channels: { fetch: async (id: string) => ({ id, isTextBased: () => true, isVoiceBased: () => true, permissionsFor: () => ({ has: () => true }) }) }, members: { fetch: async () => ({ id: "bot" }) } }) };
+    guilds = { fetch: async () => ({ id: "guild", voiceAdapterCreator: {}, channels: { fetch: async (id: string) => ({ id, isTextBased: () => true, isVoiceBased: () => true, permissionsFor: () => ({ has: () => state.permissionAllowed }) }) }, members: { fetch: async () => ({ id: "bot" }) } }) };
     constructor() { super(); state.clients.push(this); }
-    login = vi.fn(async () => "synthetic-token");
+    login = vi.fn(async () => { if (state.loginFailure) throw state.loginFailure; return "synthetic-token"; });
     isReady = () => true;
     destroy = vi.fn(async () => undefined);
   }
@@ -68,10 +75,10 @@ vi.mock("@discordjs/voice", async importOriginal => {
       state.players.push(player); return player;
     },
     joinVoiceChannel: () => {
-      const connection = Object.assign(new EventEmitter(), { state: { status: "ready" }, ping: {}, subscribe: vi.fn(), destroy: vi.fn(), rejoin: vi.fn(() => true) });
+      const connection = Object.assign(new EventEmitter(), { state: { status: state.initialVoiceStatus }, ping: {}, subscribe: vi.fn(), destroy: vi.fn(), rejoin: vi.fn(() => true) });
       state.connections.push(connection); return connection;
     },
-    entersState: async (target: unknown) => target,
+    entersState: vi.fn(async (target: any, status: string, timeoutOrSignal: number | AbortSignal) => state.enter ? state.enter(target, status, timeoutOrSignal) : target),
   };
 });
 vi.mock("./discordTts", () => ({
@@ -101,7 +108,8 @@ async function retirement() {
 }
 beforeEach(async () => {
   vi.resetModules(); state.clients.length = 0; state.connections.length = 0; state.players.length = 0; state.spoken.length = 0; state.synthesisHold = undefined;
-  state.syntheticEncoder = false;
+  state.syntheticEncoder = false; state.encoders.length = 0; state.enter = undefined;
+  state.initialVoiceStatus = "ready"; state.loginFailure = undefined; state.permissionAllowed = true;
   const preferences = await import("./discordChannelPreferences");
   vi.mocked(preferences.readChannelPreferences).mockResolvedValue(null);
   vi.stubEnv("DISCORD_BOT_TOKEN", "synthetic-token"); vi.stubEnv("DISCORD_TTS_BOT_ENABLED", "true");
@@ -251,7 +259,7 @@ describe("OpenAI Discord relay runtime", () => {
     expect(bot.getDiscordBotStatus().lastError).toBeNull();
   });
 
-  it.each(["pause", "stop", "disconnect", "client-error", "player-error", "player-pause", "idle", "reset"])("terminates promptly on %s without reconnect/replay", async reason => {
+  it.each(["pause", "stop", "disconnect", "client-error", "player-error", "player-pause", "idle", "reset"])("terminates old audio promptly on %s without replay", async reason => {
     await bot.startDiscordTtsBot(); const id = await startRelay();
     await bot.appendOpenaiDiscordRelay(1, id, 0, pcm()); await bot.appendOpenaiDiscordRelay(1, id, 1, pcm());
     const resource = state.players[0].state.resource;
@@ -278,7 +286,8 @@ describe("OpenAI Discord relay runtime", () => {
     await retirement();
     if (reason === "disconnect") {
       state.connections[0].state = { status: "ready" }; state.connections[0].emit("stateChange", { status: "disconnected" }, state.connections[0].state);
-      expect(bot.getDiscordBotStatus().state).toBe("error");
+      expect(bot.getDiscordBotStatus().state).toBe("connected");
+      expect(bot.getOpenaiDiscordRelayStatus(1).phase).toBe("error");
       expect(state.connections[0].rejoin).not.toHaveBeenCalled();
     }
   });
@@ -356,5 +365,362 @@ describe("OpenAI Discord relay runtime", () => {
     await expect(bot.beginOpenaiDiscordRelay(1, ids.at(-1)!)).rejects.toThrow(/already stopped/);
     // Older tombstones are deliberately bounded; recent Stop protection remains.
     expect((await bot.beginOpenaiDiscordRelay(1, ids[0])).phase).toBe("buffering");
+  });
+});
+
+function voiceState(connection: any, status: string, extra = {}) {
+  const old = connection.state;
+  connection.state = { status, ...extra };
+  connection.emit("stateChange", old, connection.state);
+}
+
+function holdRecovery() {
+  const waits: Array<{ resolve: () => void; reject: (error: Error) => void; signal: AbortSignal }> = [];
+  state.enter = vi.fn((target, _status, timeoutOrSignal) => new Promise((resolve, reject) => {
+    const signal = timeoutOrSignal as AbortSignal;
+    waits.push({ resolve: () => resolve(target), reject, signal });
+    signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+  }));
+  return waits;
+}
+
+async function microtasks() {
+  for (let index = 0; index < 10; index += 1) await Promise.resolve();
+}
+
+describe("Discord singleton voice recovery after relay failure", () => {
+  it.each(["disconnect", "voice-error", "client-error"])("retires real old PCM/worker on %s, restores Ready, and accepts only a fresh lease/sequence", async reason => {
+    await bot.startDiscordTtsBot(); const id = await startRelay();
+    await bot.appendOpenaiDiscordRelay(1, id, 0, pcm());
+    await bot.appendOpenaiDiscordRelay(1, id, 1, pcm());
+    const player = state.players[0]; const oldResource = player.state.resource;
+    const encoder = state.encoders[0];
+    const status = bot.getDiscordBotStatus();
+    state.clients[0].emit("messageCreate", { guildId: status.guildId, channelId: status.textChannelId, author: { bot: false, id: status.allowedUserId }, content: "Never replay this relay-time text." });
+    expect(() => bot.queueDiscordTtsTest("Never replay this failed admission.")).toThrow(/relay/);
+    expect(() => bot.queueDiscordTranscriptParagraph({ id: "blocked", transcriptId: 1, paragraphIndex: 0, text: "Never replay this paragraph." }, vi.fn())).toThrow(/relay/);
+    expect(encoder.bufferedMs).toBe(400);
+    vi.useFakeTimers(); const waits = holdRecovery();
+    const pending = bot.appendOpenaiDiscordRelay(1, id, 2, pcm());
+    const rejected = expect(pending).rejects.toThrow(/not delivered|stopped/);
+    const connection = state.connections[0];
+    if (reason === "disconnect") voiceState(connection, "disconnected");
+    if (reason === "voice-error") connection.emit("error", new Error("SECRET TOKEN RAW STATE"));
+    if (reason === "client-error") state.clients[0].emit("error", new Error("SECRET TOKEN RAW STATE"));
+    expect(bot.getDiscordBotStatus().state).toBe("reconnecting");
+    expect(bot.getOpenaiDiscordRelayStatus(1)).toMatchObject({ phase: "error", bufferedMs: 0 });
+    expect(encoder.bufferedMs).toBe(0);
+    expect(encoder.closed).toBe(true);
+    expect(encoder.pending.size).toBe(0);
+    expect(encoder.packets).toEqual([]);
+    expect(oldResource.ended).toBe(true);
+    expect(oldResource.read()).toBeNull();
+    expect(player.state.status).toBe("idle");
+    await expect(bot.beginOpenaiDiscordRelay(2, randomUUID())).rejects.toThrow(/reserved/);
+    await rejected;
+    await encoder.close(); await microtasks();
+
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(connection.rejoin).toHaveBeenCalledTimes(1);
+    expect(waits).toHaveLength(1);
+    voiceState(connection, "ready");
+    await microtasks();
+    expect(waits[0].signal.aborted).toBe(true);
+    expect(bot.getDiscordBotStatus()).toMatchObject({ state: "connected", lastError: null, lastErrorCode: null });
+    expect(bot.getOpenaiDiscordRelayStatus(1).phase).toBe("error");
+    await expect(bot.beginOpenaiDiscordRelay(1, id)).rejects.toThrow(/already stopped/);
+    await expect(bot.appendOpenaiDiscordRelay(1, id, 3, pcm())).rejects.toThrow();
+    state.syntheticEncoder = true;
+    const fresh = await startRelay(2);
+    expect((await bot.appendOpenaiDiscordRelay(2, fresh, 0, pcm())).receivedBatches).toBe(1);
+    await bot.appendOpenaiDiscordRelay(2, fresh, 1, pcm());
+    expect(player.state.resource).not.toBe(oldResource);
+    expect(player.play).toHaveBeenCalledTimes(2);
+    expect(state.clients).toHaveLength(1);
+    expect(state.players).toHaveLength(1);
+    expect(state.connections).toHaveLength(1);
+    expect(connection.subscribe).toHaveBeenCalledTimes(1);
+    expect(state.spoken).toEqual([]);
+    expect(bot.getDiscordBotStatus().history).toEqual([]);
+  });
+
+  it("a successful wait restores an already-Ready singleton even without a new stateChange", async () => {
+    await bot.startDiscordTtsBot(); vi.useFakeTimers();
+    const connection = state.connections[0];
+    connection.emit("error", new Error("SECRET NETWORK ERROR"));
+    expect(bot.getDiscordBotStatus().state).toBe("reconnecting");
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(connection.rejoin).toHaveBeenCalledTimes(1);
+    expect(bot.getDiscordBotStatus()).toMatchObject({ state: "connected", lastError: null });
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(connection.rejoin).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not rejoin or resume a bot already paused before disconnect/error/Ready", async () => {
+    await bot.startDiscordTtsBot(); vi.useFakeTimers();
+    const connection = state.connections[0];
+    bot.pauseDiscordTtsBot();
+    voiceState(connection, "disconnected");
+    connection.emit("error", new Error("SECRET"));
+    state.clients[0].emit("error", new Error("SECRET"));
+    voiceState(connection, "ready");
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(connection.rejoin).not.toHaveBeenCalled();
+    expect(bot.getDiscordBotStatus().state).toBe("paused");
+    expect(state.spoken).toEqual([]);
+  });
+
+  it("latches Pause after five failed rejoins so late Ready cannot recover or admit playback", async () => {
+    await bot.startDiscordTtsBot(); vi.useFakeTimers();
+    const connection = state.connections[0];
+    connection.rejoin.mockReturnValue(false);
+    voiceState(connection, "disconnected");
+    for (const delay of [1_000, 2_000, 4_000, 8_000, 16_000]) await vi.advanceTimersByTimeAsync(delay);
+    expect(connection.rejoin).toHaveBeenCalledTimes(5);
+    expect(bot.getDiscordBotStatus().state).toBe("error");
+
+    expect(bot.pauseDiscordTtsBot().state).toBe("paused");
+    voiceState(connection, "ready");
+    expect(bot.getDiscordBotStatus().state).toBe("paused");
+    const status = bot.getDiscordBotStatus();
+    state.clients[0].emit("messageCreate", { guildId: status.guildId, channelId: status.textChannelId, author: { bot: false, id: status.allowedUserId }, content: "Do not play after Pause." });
+    await expect(bot.beginOpenaiDiscordRelay(1, randomUUID())).rejects.toThrow(/Connected/);
+    expect(() => bot.queueDiscordTtsTest("Do not admit manual playback.")).toThrow(/연결/);
+    expect(() => bot.queueDiscordTranscriptParagraph({ id: "paused", transcriptId: 1, paragraphIndex: 0, text: "Do not admit this paragraph." }, vi.fn())).toThrow(/Connected/);
+
+    voiceState(connection, "disconnected");
+    connection.emit("error", new Error("SECRET LATE FAILURE"));
+    state.clients[0].emit("error", new Error("SECRET LATE FAILURE"));
+    voiceState(connection, "ready");
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(bot.getDiscordBotStatus()).toMatchObject({ state: "paused", queueDepth: 0, history: [] });
+    expect(connection.rejoin).toHaveBeenCalledTimes(5);
+    expect(state.spoken).toEqual([]);
+    expect(state.players[0].play).not.toHaveBeenCalled();
+  });
+
+  it.each(["never-started", "stopped", "reset", "disabled", "startup-error"])("Pause preserves an inactive %s runtime", async reason => {
+    vi.useFakeTimers();
+    if (reason === "disabled") vi.stubEnv("DISCORD_TTS_BOT_ENABLED", "false");
+    if (reason === "startup-error") state.loginFailure = new Error("Synthetic login failure");
+    if (reason !== "never-started") await bot.startDiscordTtsBot();
+    if (reason === "stopped") await bot.stopDiscordTtsBot();
+    if (reason === "reset") bot.resetDiscordBotForTests();
+    const expected = reason === "disabled" ? "disabled" : reason === "startup-error" ? "error" : "stopped";
+    expect(bot.getDiscordBotStatus().state).toBe(expected);
+    expect(bot.pauseDiscordTtsBot().state).toBe(expected);
+    if (reason === "reset") voiceState(state.connections[0], "ready");
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(bot.getDiscordBotStatus().state).toBe(expected);
+    for (const connection of state.connections) expect(connection.rejoin).not.toHaveBeenCalled();
+    expect(state.spoken).toEqual([]);
+    expect(state.players[0].play).not.toHaveBeenCalled();
+  });
+
+  it("coalesces error/disconnect events during the timer AND asynchronous Ready wait without resetting on intermediate transitions", async () => {
+    await bot.startDiscordTtsBot(); vi.useFakeTimers();
+    const connection = state.connections[0]; const waits = holdRecovery();
+    voiceState(connection, "disconnected");
+    connection.emit("error", new Error("SECRET"));
+    state.clients[0].emit("error", new Error("SECRET"));
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(connection.rejoin).toHaveBeenCalledTimes(1);
+    voiceState(connection, "connecting");
+    voiceState(connection, "signalling");
+    voiceState(connection, "disconnected");
+    connection.emit("error", new Error("SECRET"));
+    state.clients[0].emit("error", new Error("SECRET"));
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(connection.rejoin).toHaveBeenCalledTimes(1);
+    expect(bot.getDiscordBotStatus().lastError).toContain("(1/5)");
+    waits[0].reject(new Error("SECRET WAIT FAILURE")); await microtasks();
+    expect(bot.getDiscordBotStatus().lastError).toContain("(2/5)");
+    await vi.advanceTimersByTimeAsync(1_999);
+    expect(connection.rejoin).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(connection.rejoin).toHaveBeenCalledTimes(2);
+    voiceState(connection, "ready"); await microtasks();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(connection.rejoin).toHaveBeenCalledTimes(2);
+    expect(bot.getDiscordBotStatus().state).toBe("connected");
+  });
+
+  it.each(["stop", "reset", "pause"])("%s invalidates a pending wait and cannot restore/replay old audio", async action => {
+    await bot.startDiscordTtsBot(); vi.useFakeTimers();
+    const connection = state.connections[0]; const waits = holdRecovery();
+    voiceState(connection, "disconnected");
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(waits).toHaveLength(1);
+    if (action === "stop") await bot.stopDiscordTtsBot();
+    if (action === "reset") bot.resetDiscordBotForTests();
+    if (action === "pause") bot.pauseDiscordTtsBot();
+    expect(waits[0].signal.aborted).toBe(true);
+    waits[0].resolve();
+    voiceState(connection, "ready");
+    connection.emit("error", new Error("SECRET LATE FAILURE"));
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(connection.rejoin).toHaveBeenCalledTimes(1);
+    expect(bot.getDiscordBotStatus().state).toBe(action === "pause" ? "paused" : "stopped");
+    expect(state.spoken).toEqual([]);
+    expect(state.players[0].play).not.toHaveBeenCalled();
+  });
+
+  it("Stop before the recovery timer fires prevents rejoin", async () => {
+    await bot.startDiscordTtsBot(); vi.useFakeTimers();
+    const connection = state.connections[0];
+    voiceState(connection, "disconnected");
+    await bot.stopDiscordTtsBot();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(connection.rejoin).not.toHaveBeenCalled();
+    expect(bot.getDiscordBotStatus().state).toBe("stopped");
+  });
+
+  it("a retired connection and stale wait cannot change a new generation's recovery", async () => {
+    await bot.startDiscordTtsBot(); vi.useFakeTimers();
+    const oldConnection = state.connections[0]; const waits = holdRecovery();
+    voiceState(oldConnection, "disconnected");
+    await vi.advanceTimersByTimeAsync(1_000);
+    const staleReady = oldConnection.listeners("stateChange")[0];
+    const staleError = oldConnection.listeners("error")[0];
+    const staleClientError = state.clients[0].listeners("error")[0];
+    await bot.stopDiscordTtsBot(); state.enter = undefined;
+    await bot.startDiscordTtsBot(); const newConnection = state.connections[1];
+    const freshWaits = holdRecovery();
+    voiceState(newConnection, "disconnected");
+    await vi.advanceTimersByTimeAsync(1_000);
+    waits[0].resolve();
+    staleReady({ status: "disconnected" }, { status: "ready" });
+    staleError(new Error("SECRET OLD CONNECTION"));
+    staleClientError(new Error("SECRET OLD CLIENT"));
+    await microtasks();
+    expect(freshWaits[0].signal.aborted).toBe(false);
+    expect(bot.getDiscordBotStatus().state).toBe("reconnecting");
+    expect(newConnection.rejoin).toHaveBeenCalledTimes(1);
+    voiceState(newConnection, "ready"); await microtasks();
+    expect(bot.getDiscordBotStatus().state).toBe("connected");
+    expect(state.players).toHaveLength(1);
+  });
+
+  it.each(["rejected", "wait-error", "timeout"])("bounds %s recovery to five attempts with 1/2/4/8/16s backoff", async failure => {
+    await bot.startDiscordTtsBot(); vi.useFakeTimers();
+    const connection = state.connections[0];
+    if (failure === "rejected") connection.rejoin.mockReturnValue(false);
+    if (failure === "wait-error") state.enter = vi.fn(async () => { throw new Error("SECRET RAW NETWORK STATE"); });
+    if (failure === "timeout") holdRecovery();
+    voiceState(connection, "disconnected");
+    const delays = [1_000, 2_000, 4_000, 8_000, 16_000];
+    for (const [index, delay] of delays.entries()) {
+      await vi.advanceTimersByTimeAsync(delay - 1);
+      expect(connection.rejoin).toHaveBeenCalledTimes(index);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(connection.rejoin).toHaveBeenCalledTimes(index + 1);
+      voiceState(connection, "connecting");
+      voiceState(connection, "disconnected");
+      connection.emit("error", new Error("SECRET"));
+      if (failure === "timeout") await vi.advanceTimersByTimeAsync(10_000);
+    }
+    expect(bot.getDiscordBotStatus()).toMatchObject({ state: "error", lastErrorCode: "connection_unavailable" });
+    await vi.advanceTimersByTimeAsync(120_000);
+    connection.emit("error", new Error("SECRET AFTER EXHAUSTION"));
+    expect(connection.rejoin).toHaveBeenCalledTimes(5);
+    expect(bot.getDiscordBotStatus().lastError).not.toContain("SECRET");
+    voiceState(connection, "ready");
+    expect(bot.getDiscordBotStatus().state).toBe("connected");
+    voiceState(connection, "disconnected");
+    expect(bot.getDiscordBotStatus().lastError).toContain("(1/5)");
+  });
+
+  it("keeps voice/network diagnostics and recovery logs free of token/raw networking state", async () => {
+    const info = vi.spyOn(console, "info").mockImplementation(() => undefined);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    await bot.startDiscordTtsBot(); vi.useFakeTimers();
+    const connection = state.connections[0];
+    voiceState(connection, "disconnected", { networking: { state: { code: 3, token: "SECRET TOKEN", encryption: "SECRET RAW STATE" } } });
+    connection.emit("error", new Error("SECRET TOKEN RAW STATE"));
+    state.clients[0].emit("error", new Error("SECRET TOKEN RAW STATE"));
+    expect(JSON.stringify(bot.getDiscordBotStatus())).not.toContain("SECRET");
+    expect(JSON.stringify([...info.mock.calls, ...warn.mock.calls, ...error.mock.calls])).not.toContain("SECRET");
+  });
+});
+
+describe("Narrow automatic startup network retry", () => {
+  it("retries only the exact voice IP-discovery closure with fresh retired clients, at most three retries", async () => {
+    vi.useFakeTimers(); state.initialVoiceStatus = "connecting";
+    state.enter = vi.fn(async () => { throw new Error("Cannot perform IP discovery - socket closed"); });
+    expect((await bot.startDiscordTtsBot()).state).toBe("starting");
+    for (const [index, delay] of [1_500, 3_000, 4_500].entries()) {
+      expect(state.clients[index].destroy).toHaveBeenCalledTimes(1);
+      expect(state.clients[index].listenerCount("error")).toBe(0);
+      expect(state.connections[index].destroy).toHaveBeenCalledTimes(1);
+      expect(state.connections[index].rejoin).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(delay);
+    }
+    expect(bot.getDiscordBotStatus()).toMatchObject({ state: "error", connectionDiagnostics: { startupRetryAttempts: 3 } });
+    expect(state.connections).toHaveLength(4);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(state.connections).toHaveLength(4);
+    expect(state.players).toHaveLength(1);
+    expect(state.spoken).toEqual([]);
+  });
+
+  it("restores Ready on an automatic fresh-client startup retry and Stop cancels queued retry", async () => {
+    vi.useFakeTimers(); state.initialVoiceStatus = "connecting";
+    state.enter = async () => { throw new Error("Cannot perform IP discovery - socket closed"); };
+    await bot.startDiscordTtsBot(); state.enter = undefined; state.initialVoiceStatus = "ready";
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(bot.getDiscordBotStatus()).toMatchObject({ state: "connected", connectionDiagnostics: { startupRetryAttempts: 0 } });
+    expect(state.clients[0].destroy).toHaveBeenCalledTimes(1);
+    expect(state.connections[1].subscribe).toHaveBeenCalledTimes(1);
+    await bot.stopDiscordTtsBot();
+    state.initialVoiceStatus = "connecting";
+    state.enter = async () => { throw new Error("Cannot perform IP discovery - socket closed"); };
+    await bot.startDiscordTtsBot(); await bot.stopDiscordTtsBot();
+    const attempts = state.connections.length;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(state.connections).toHaveLength(attempts);
+    expect(bot.getDiscordBotStatus().state).toBe("stopped");
+  });
+
+  it("Pause cancels an automatic startup network retry without resuming the bot", async () => {
+    vi.useFakeTimers(); state.initialVoiceStatus = "connecting";
+    state.enter = async () => { throw new Error("Cannot perform IP discovery - socket closed"); };
+    await bot.startDiscordTtsBot(); bot.pauseDiscordTtsBot();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(bot.getDiscordBotStatus().state).toBe("paused");
+    expect(state.connections).toHaveLength(1);
+    expect(state.spoken).toEqual([]);
+  });
+
+  it.each(["ready", "network-failure"])("Pause during initial readiness stays paused after late %s", async outcome => {
+    vi.useFakeTimers(); state.initialVoiceStatus = "connecting";
+    let complete!: () => void;
+    state.enter = target => new Promise((resolve, reject) => {
+      complete = () => outcome === "ready" ? resolve(target) : reject(new Error("Cannot perform IP discovery - socket closed"));
+    });
+    const startup = bot.startDiscordTtsBot(); await microtasks();
+    expect(state.connections).toHaveLength(1);
+    bot.pauseDiscordTtsBot(); complete();
+    expect((await startup).state).toBe("paused");
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(state.connections).toHaveLength(1);
+    expect(bot.getDiscordBotStatus().state).toBe("paused");
+    expect(state.spoken).toEqual([]);
+  });
+
+  it.each(["login", "permissions", "missing-token", "disabled", "other-voice-error"])("does not broaden network retry to %s failures", async failure => {
+    vi.useFakeTimers();
+    if (failure === "login") state.loginFailure = new Error("Cannot perform IP discovery - socket closed");
+    if (failure === "permissions") state.permissionAllowed = false;
+    if (failure === "missing-token") vi.stubEnv("DISCORD_BOT_TOKEN", "");
+    if (failure === "disabled") vi.stubEnv("DISCORD_TTS_BOT_ENABLED", "false");
+    if (failure === "other-voice-error") state.enter = async () => { throw new Error("Other socket closed failure"); };
+    const status = await bot.startDiscordTtsBot();
+    expect(status.state).toBe(["missing-token", "disabled"].includes(failure) ? "disabled" : "error");
+    expect(status.connectionDiagnostics.startupRetryAttempts).toBe(0);
+    const attempts = state.connections.length;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(state.connections).toHaveLength(attempts);
+    expect(state.clients[0].login).toHaveBeenCalledTimes(["missing-token", "disabled"].includes(failure) ? 0 : 1);
   });
 });
