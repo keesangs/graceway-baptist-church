@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { TRPCError } from "@trpc/server";
 import { OpenaiDiscordAudio } from "./openaiDiscordAudio";
-import { RELAY_MAX_SECONDS, RELAY_PCM_BYTES, type RelaySnapshot } from "../shared/openaiDiscordRelay";
+import { RELAY_MAX_BATCHES, RELAY_MAX_SECONDS, RELAY_PCM_BYTES, type RelaySnapshot } from "../shared/openaiDiscordRelay";
+import { TRANSLATION_DURATION_LABEL } from "../shared/openaiTranslationPolicy";
 import { discordChannelInputSchema, savedDiscordChannelSchema } from "../shared/discordChannelControls";
 import { readChannelPreferences, saveChannelPreferences } from "./discordChannelPreferences";
 import { prepareTranscriptFeed } from "../shared/discordTranscriptFeed";
@@ -178,7 +179,7 @@ export async function beginOpenaiDiscordRelay(userId: number, sessionId: string)
   relayLease = lease;
   lease.timer = setInterval(() => {
     if (relayLease !== lease || lease.retirement) return;
-    if (Date.now() - lease.startedAt >= RELAY_MAX_SECONDS * 1_000) terminateRelay(lease, "stopped", "Discord relay reached its 120-second limit.");
+    if (Date.now() - lease.startedAt >= RELAY_MAX_SECONDS * 1_000) terminateRelay(lease, "stopped", `Discord relay reached its ${TRANSLATION_DURATION_LABEL} limit.`);
     else if (lease.nextSequence === 0 ? Date.now() - lease.startedAt >= 25_000 : Date.now() - lease.lastIngressAt >= 3_000) terminateRelay(lease, "error", "Discord relay audio ingress timed out.");
     else if (runtimeState !== "connected" || connection?.state.status !== VoiceConnectionStatus.Ready || lease.generation !== queueGeneration) terminateRelay(lease, "error", "Discord relay lost its ready connection.");
   }, 100);
@@ -221,7 +222,7 @@ export async function appendOpenaiDiscordRelay(userId: number, sessionId: string
   }
   const elapsed = Date.now() - lease.startedAt;
   if (!Number.isSafeInteger(sequence) || sequence !== lease.nextSequence || !Buffer.isBuffer(pcm) || pcm.length !== RELAY_PCM_BYTES
-    || lease.nextSequence >= RELAY_MAX_SECONDS * 5 || elapsed >= RELAY_MAX_SECONDS * 1_000
+    || lease.nextSequence >= RELAY_MAX_BATCHES || elapsed >= RELAY_MAX_SECONDS * 1_000
     || (lease.nextSequence + 1) * 200 > elapsed + 1_200) {
     terminateRelay(lease, "error", "Discord relay audio sequence, size or rate exceeded the safe limit.");
     throw new TRPCError({ code: "BAD_REQUEST", message: "Discord relay audio sequence, size or rate exceeded the safe limit." });

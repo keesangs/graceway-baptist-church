@@ -3,11 +3,19 @@ import { appRouter } from "./routers";
 import {
   getOpenaiTranslationStatus,
   resetOpenaiTranslationThrottleForTests,
+  TRANSLATION_PILOT_SECONDS,
 } from "./openaiTranslation";
 import type { TrpcContext } from "./_core/context";
+import {
+  TRANSLATION_MAX_SECONDS,
+  TRANSLATION_MAX_START_REQUESTS,
+  TRANSLATION_START_LIMIT_MESSAGE,
+  TRANSLATION_START_WINDOW_MS,
+} from "../shared/openaiTranslationPolicy";
 
 const key = "synthetic-permanent-openai-key";
-const secret = "ek_synthetic_ephemeral_secret";
+// Synthetic mock credential, never issued by a provider.
+const secret = "ek_synthetic_ephemeral_secret"; // pragma: allowlist secret
 function ctx(role: "admin" | "user" | null): TrpcContext {
   return {
     user: role
@@ -51,10 +59,12 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
+  vi.restoreAllMocks();
+  vi.useRealTimers();
   resetOpenaiTranslationThrottleForTests();
 });
 
-describe("OpenAI administrator browser pilot", () => {
+describe("OpenAI administrator browser translation", () => {
   for (const role of [null, "user"] as const)
     it(`denies status and credentials to ${role}`, async () => {
       const client = appRouter.createCaller(ctx(role));
@@ -75,9 +85,10 @@ describe("OpenAI administrator browser pilot", () => {
       configured: true,
       model: "gpt-realtime-translate",
       targetLanguage: "en",
-      pilotMaxSeconds: 120,
+      pilotMaxSeconds: TRANSLATION_MAX_SECONDS,
       pricePerMinute: 0.034,
     });
+    expect(TRANSLATION_PILOT_SECONDS).toBe(60 * 60);
     expect(context.res.setHeader).toHaveBeenCalledWith(
       "Cache-Control",
       "private, no-store"
@@ -130,6 +141,7 @@ describe("OpenAI administrator browser pilot", () => {
       },
     });
     expect(result.clientSecret).toBe(secret);
+    expect(result.pilotMaxSeconds).toBe(TRANSLATION_MAX_SECONDS);
     expect(JSON.stringify(result)).not.toContain(key);
     expect(result).not.toHaveProperty("session");
     expect(context.res.setHeader).toHaveBeenCalledWith(
@@ -187,27 +199,59 @@ describe("OpenAI administrator browser pilot", () => {
         })
       ).rejects.toThrow(/OpenAI/);
     });
-  it("bounds session requests per admin and permits new requests after the window", async () => {
-    for (let i = 0; i < 3; i++)
-      await caller().openaiTranslation.createSession({
-        acknowledgeAudioProcessing: true,
-      });
+  it("admits requests four through twenty, rejects twenty-one, and resets exactly at the fixed five-minute boundary", async () => {
+    const start = 1_800_000_000_000;
+    const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+    expect(TRANSLATION_MAX_START_REQUESTS).toBe(20);
+    for (let i = 0; i < TRANSLATION_MAX_START_REQUESTS; i++) {
+      clock.mockReturnValue(start + i * 1_000);
+      await expect(
+        caller().openaiTranslation.createSession({
+          acknowledgeAudioProcessing: true,
+        })
+      ).resolves.toMatchObject({ pilotMaxSeconds: TRANSLATION_MAX_SECONDS });
+    }
+    clock.mockReturnValue(start + TRANSLATION_START_WINDOW_MS - 1);
     await expect(
       caller().openaiTranslation.createSession({
         acknowledgeAudioProcessing: true,
       })
-    ).rejects.toThrow("three session requests");
-    expect(fetcher).toHaveBeenCalledTimes(3);
-    const now = Date.now();
-    vi.spyOn(Date, "now").mockReturnValue(now + 301_000);
+    ).rejects.toMatchObject({
+      code: "TOO_MANY_REQUESTS",
+      message: TRANSLATION_START_LIMIT_MESSAGE,
+    });
+    expect(fetcher).toHaveBeenCalledTimes(TRANSLATION_MAX_START_REQUESTS);
+    clock.mockReturnValue(start + TRANSLATION_START_WINDOW_MS);
     await caller().openaiTranslation.createSession({
       acknowledgeAudioProcessing: true,
     });
-    vi.restoreAllMocks();
+    expect(fetcher).toHaveBeenCalledTimes(TRANSLATION_MAX_START_REQUESTS + 1);
   });
-  it("rejects overlapping credential requests without making a second upstream call", async () => {
+  it("counts admitted provider failures toward the same twenty-request allowance", async () => {
+    vi.spyOn(Date, "now").mockReturnValue(1_800_000_000_000);
+    fetcher.mockImplementation(() =>
+      Promise.resolve(new Response("private provider failure", { status: 500 }))
+    );
+    for (let i = 0; i < TRANSLATION_MAX_START_REQUESTS; i++)
+      await expect(
+        caller().openaiTranslation.createSession({
+          acknowledgeAudioProcessing: true,
+        })
+      ).rejects.toMatchObject({ code: "BAD_GATEWAY" });
+    await expect(
+      caller().openaiTranslation.createSession({
+        acknowledgeAudioProcessing: true,
+      })
+    ).rejects.toMatchObject({
+      code: "TOO_MANY_REQUESTS",
+      message: TRANSLATION_START_LIMIT_MESSAGE,
+    });
+    expect(fetcher).toHaveBeenCalledTimes(TRANSLATION_MAX_START_REQUESTS);
+  });
+  it("rejects overlapping credential requests without an upstream call or consuming another admission", async () => {
+    vi.spyOn(Date, "now").mockReturnValue(1_800_000_000_000);
     let resolve!: (response: Response) => void;
-    fetcher.mockReturnValue(
+    fetcher.mockReturnValueOnce(
       new Promise<Response>(done => {
         resolve = done;
       })
@@ -226,5 +270,45 @@ describe("OpenAI administrator browser pilot", () => {
     resolve(new Response(JSON.stringify(body())));
     await first;
     expect(fetcher).toHaveBeenCalledTimes(1);
+    for (let i = 1; i < TRANSLATION_MAX_START_REQUESTS; i++)
+      await caller().openaiTranslation.createSession({
+        acknowledgeAudioProcessing: true,
+      });
+    await expect(
+      caller().openaiTranslation.createSession({
+        acknowledgeAudioProcessing: true,
+      })
+    ).rejects.toMatchObject({
+      code: "TOO_MANY_REQUESTS",
+      message: TRANSLATION_START_LIMIT_MESSAGE,
+    });
+    expect(fetcher).toHaveBeenCalledTimes(TRANSLATION_MAX_START_REQUESTS);
+  });
+  it("keeps an in-flight request exclusive even after its fixed window expires", async () => {
+    const start = 1_800_000_000_000;
+    const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+    let resolve!: (response: Response) => void;
+    fetcher.mockReturnValueOnce(
+      new Promise<Response>(done => {
+        resolve = done;
+      })
+    );
+    const first = caller().openaiTranslation.createSession({
+      acknowledgeAudioProcessing: true,
+    });
+    await vi.waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1));
+    clock.mockReturnValue(start + TRANSLATION_START_WINDOW_MS);
+    await expect(
+      caller().openaiTranslation.createSession({
+        acknowledgeAudioProcessing: true,
+      })
+    ).rejects.toMatchObject({ code: "CONFLICT" });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    resolve(new Response(JSON.stringify(body())));
+    await first;
+    await caller().openaiTranslation.createSession({
+      acknowledgeAudioProcessing: true,
+    });
+    expect(fetcher).toHaveBeenCalledTimes(2);
   });
 });

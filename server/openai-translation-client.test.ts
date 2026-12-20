@@ -5,6 +5,10 @@ import {
   type TranslationCredential,
   type TrialState,
 } from "../client/src/lib/openaiTranslationSession";
+import {
+  TRANSLATION_MAX_SECONDS,
+  TRANSLATION_START_LIMIT_MESSAGE,
+} from "../shared/openaiTranslationPolicy";
 
 const peers: Peer[] = [];
 const stream = () => {
@@ -35,11 +39,12 @@ class Peer {
   }
 }
 const credential = (): TranslationCredential => ({
-  clientSecret: "ek_ephemeral_test",
+  // Synthetic mock credential, never issued by a provider.
+  clientSecret: "ek_ephemeral_test", // pragma: allowlist secret
   expiresAt: Date.now() / 1000 + 60,
   model: "gpt-realtime-translate",
   targetLanguage: "en",
-  pilotMaxSeconds: 120,
+  pilotMaxSeconds: TRANSLATION_MAX_SECONDS,
 });
 let input: ReturnType<typeof stream>;
 let getUserMedia: ReturnType<typeof vi.fn>;
@@ -356,12 +361,31 @@ describe("browser-only live translation lifetime", () => {
     expect(input.track.stop).toHaveBeenCalled();
     expect(createSession).not.toHaveBeenCalled();
   });
-  it("stops at the two-minute browser cap and never auto-restarts", async () => {
+  it("continues beyond two minutes, stops exactly at sixty minutes, and never auto-restarts", async () => {
     await trial.start();
-    await vi.advanceTimersByTimeAsync(120_000);
+    await vi.advanceTimersByTimeAsync(121_000);
+    expect(states.at(-1)).toMatchObject({ phase: "live", elapsedSeconds: 121 });
+    expect(input.track.stop).not.toHaveBeenCalled();
+    expect(createSession).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(TRANSLATION_MAX_SECONDS * 1000 - 121_001);
+    expect(states.at(-1)?.phase).toBe("live");
+    await vi.advanceTimersByTimeAsync(1);
     expect(states.at(-1)?.phase).toBe("stopped");
-    expect(states.at(-1)?.message).toContain("two-minute");
+    expect(states.at(-1)?.message).toContain("60-minute");
     expect(input.track.stop).toHaveBeenCalled();
+    expect(peers[0].close).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(300_000);
+    expect(createSession).toHaveBeenCalledTimes(1);
+  });
+  it("retains the new safe start-limit message without creating a peer or retrying", async () => {
+    createSession.mockRejectedValueOnce(
+      new Error(TRANSLATION_START_LIMIT_MESSAGE)
+    );
+    await trial.start();
+    expect(states.at(-1)?.message).toBe(TRANSLATION_START_LIMIT_MESSAGE);
+    expect(input.track.stop).toHaveBeenCalledTimes(1);
+    expect(peers).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(300_000);
     expect(createSession).toHaveBeenCalledTimes(1);
   });
   it("disposes without publishing new UI state", async () => {

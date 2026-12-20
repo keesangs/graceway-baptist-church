@@ -10,6 +10,7 @@ import {
   waitFor,
 } from "@testing-library/react";
 import type { RelaySnapshot } from "../shared/openaiDiscordRelay";
+import { TRANSLATION_MAX_SECONDS } from "../shared/openaiTranslationPolicy";
 const originalVisibility = Object.getOwnPropertyDescriptor(
   document,
   "visibilityState"
@@ -32,6 +33,16 @@ const mocks = vi.hoisted(() => ({
 }));
 vi.mock("@/lib/trpc", () => ({
   trpc: {
+    useUtils: () => ({
+      client: {
+        openaiTranslation: {
+          beginRelay: { mutate: mocks.begin },
+          appendRelay: { mutate: mocks.append },
+          appendRelayBatches: { mutate: mocks.appendBatches },
+          stopRelay: { mutate: mocks.stop },
+        },
+      },
+    }),
     openaiTranslation: {
       status: {
         useQuery: () => ({
@@ -49,12 +60,6 @@ vi.mock("@/lib/trpc", () => ({
         }),
       },
       createSession: { useMutation: () => ({ mutateAsync: mocks.token }) },
-      beginRelay: { useMutation: () => ({ mutateAsync: mocks.begin }) },
-      appendRelay: { useMutation: () => ({ mutateAsync: mocks.append }) },
-      appendRelayBatches: {
-        useMutation: () => ({ mutateAsync: mocks.appendBatches }),
-      },
-      stopRelay: { useMutation: () => ({ mutateAsync: mocks.stop }) },
     },
   },
 }));
@@ -131,7 +136,7 @@ beforeEach(() => {
     expiresAt: Date.now() / 1000 + 60,
     model: "gpt-realtime-translate",
     targetLanguage: "en",
-    pilotMaxSeconds: 120,
+    pilotMaxSeconds: TRANSLATION_MAX_SECONDS,
   });
   track = { stop: vi.fn(), onended: null };
   mic = vi.fn().mockResolvedValue({
@@ -363,7 +368,7 @@ it.each(["pagehide", "unmount"])(
   }
 );
 
-it("ends hidden Discord translation at the existing two-minute cap without reconnecting", async () => {
+it("keeps hidden Discord translation beyond two minutes and ends at sixty minutes without reconnecting", async () => {
   vi.useFakeTimers();
   render(React.createElement(OpenAiTranslationTrial));
   await act(async () => choose());
@@ -376,7 +381,13 @@ it("ends hidden Discord translation at the existing two-minute cap without recon
   fireEvent(document, new Event("visibilitychange"));
   expect(mocks.close).toHaveBeenCalledTimes(closes);
   await act(async () => {
-    await vi.advanceTimersByTimeAsync(120_000);
+    await vi.advanceTimersByTimeAsync(121_000);
+  });
+  expect(screen.getByRole("status").textContent).toContain("OpenAI connected");
+  expect(track.stop).not.toHaveBeenCalled();
+  expect(mocks.close).toHaveBeenCalledTimes(closes);
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(TRANSLATION_MAX_SECONDS * 1000 - 121_000);
   });
   expect(screen.getByRole("status").textContent).toContain("stopped");
   expect(track.stop).toHaveBeenCalledTimes(1);
@@ -487,7 +498,8 @@ it("keeps the live peer, microphone, and Discord reservation through transient c
   );
   expectSessionActive(activePeer, closes);
   expect(
-    screen.getByRole("button", { name: "Start translation trial" })
+    screen
+      .getByRole("button", { name: "Start translation trial" })
       .hasAttribute("disabled")
   ).toBe(true);
   const refresh = screen.getByRole("button", { name: "Refresh configuration" });
@@ -520,41 +532,48 @@ it.each([
   ["transient", undefined, configurationRefreshFailure],
   ["FORBIDDEN", "FORBIDDEN", configurationAuthFailure],
   ["UNAUTHORIZED", "UNAUTHORIZED", configurationAuthFailure],
-])("blocks manual Start while configuration status has a %s error", async (_label, code, safeMessage) => {
-  mocks.statusError = Object.assign(
-    new Error("private-idle-configuration-runtime-token"),
-    code ? { data: { code } } : {}
-  );
-  const view = render(React.createElement(OpenAiTranslationTrial));
-  choose();
-  expect(screen.getByRole("alert").textContent).toContain(safeMessage);
-  expect(document.body.textContent).not.toContain(
-    "private-idle-configuration-runtime-token"
-  );
-  expect(
-    screen.getByRole("button", { name: "Start translation trial" })
-      .hasAttribute("disabled")
-  ).toBe(true);
-  await act(async () =>
-    fireEvent.click(screen.getByRole("button", { name: "Refresh configuration" }))
-  );
-  expect(mocks.configurationRefetch).toHaveBeenCalledTimes(1);
-  expect(mocks.begin).not.toHaveBeenCalled();
-  expect(mocks.token).not.toHaveBeenCalled();
-  expect(mic).not.toHaveBeenCalled();
-  expect(mocks.peers).toHaveLength(0);
+])(
+  "blocks manual Start while configuration status has a %s error",
+  async (_label, code, safeMessage) => {
+    mocks.statusError = Object.assign(
+      new Error("private-idle-configuration-runtime-token"),
+      code ? { data: { code } } : {}
+    );
+    const view = render(React.createElement(OpenAiTranslationTrial));
+    choose();
+    expect(screen.getByRole("alert").textContent).toContain(safeMessage);
+    expect(document.body.textContent).not.toContain(
+      "private-idle-configuration-runtime-token"
+    );
+    expect(
+      screen
+        .getByRole("button", { name: "Start translation trial" })
+        .hasAttribute("disabled")
+    ).toBe(true);
+    await act(async () =>
+      fireEvent.click(
+        screen.getByRole("button", { name: "Refresh configuration" })
+      )
+    );
+    expect(mocks.configurationRefetch).toHaveBeenCalledTimes(1);
+    expect(mocks.begin).not.toHaveBeenCalled();
+    expect(mocks.token).not.toHaveBeenCalled();
+    expect(mic).not.toHaveBeenCalled();
+    expect(mocks.peers).toHaveLength(0);
 
-  mocks.statusError = null;
-  view.rerender(React.createElement(OpenAiTranslationTrial));
-  expect(
-    screen.getByRole("button", { name: "Start translation trial" })
-      .hasAttribute("disabled")
-  ).toBe(false);
-  expect(mocks.begin).not.toHaveBeenCalled();
-  expect(mocks.token).not.toHaveBeenCalled();
-  expect(mic).not.toHaveBeenCalled();
-  expect(mocks.peers).toHaveLength(0);
-});
+    mocks.statusError = null;
+    view.rerender(React.createElement(OpenAiTranslationTrial));
+    expect(
+      screen
+        .getByRole("button", { name: "Start translation trial" })
+        .hasAttribute("disabled")
+    ).toBe(false);
+    expect(mocks.begin).not.toHaveBeenCalled();
+    expect(mocks.token).not.toHaveBeenCalled();
+    expect(mic).not.toHaveBeenCalled();
+    expect(mocks.peers).toHaveLength(0);
+  }
+);
 
 it.each(["FORBIDDEN", "UNAUTHORIZED"])(
   "immediately releases live media on %s configuration authorization loss without restarting after recovery",
@@ -576,12 +595,15 @@ it.each(["FORBIDDEN", "UNAUTHORIZED"])(
     );
     expectSessionReleased(activePeer, closes);
     expect(
-      screen.getByRole("button", { name: "Start translation trial" })
+      screen
+        .getByRole("button", { name: "Start translation trial" })
         .hasAttribute("disabled")
     ).toBe(true);
     const releasedCloses = mocks.close.mock.calls.length;
     await act(async () =>
-      fireEvent.click(screen.getByRole("button", { name: "Refresh configuration" }))
+      fireEvent.click(
+        screen.getByRole("button", { name: "Refresh configuration" })
+      )
     );
     expect(mocks.configurationRefetch).toHaveBeenCalledTimes(1);
     expectSessionReleased(activePeer, closes);
@@ -592,7 +614,8 @@ it.each(["FORBIDDEN", "UNAUTHORIZED"])(
     expectSessionReleased(activePeer, closes);
     expect(mocks.close).toHaveBeenCalledTimes(releasedCloses);
     expect(
-      screen.getByRole("button", { name: "Start translation trial" })
+      screen
+        .getByRole("button", { name: "Start translation trial" })
         .hasAttribute("disabled")
     ).toBe(false);
   }
@@ -621,7 +644,8 @@ it("fails closed on a Discord relay read error and does not auto-restart when ve
   expect(mocks.close).toHaveBeenCalledTimes(releasedCloses);
   expect(screen.getByRole("alert").textContent).toBe(relayVerificationFailure);
   expect(
-    screen.getByRole("button", { name: "Start translation trial" })
+    screen
+      .getByRole("button", { name: "Start translation trial" })
       .hasAttribute("disabled")
   ).toBe(false);
 });

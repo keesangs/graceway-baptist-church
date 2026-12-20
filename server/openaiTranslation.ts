@@ -1,12 +1,19 @@
 import { createHash } from "node:crypto";
 import { TRPCError } from "@trpc/server";
 import { z } from "zod";
+import {
+  TRANSLATION_MAX_SECONDS,
+  TRANSLATION_MAX_START_REQUESTS,
+  TRANSLATION_START_LIMIT_MESSAGE,
+  TRANSLATION_START_WINDOW_MS,
+} from "../shared/openaiTranslationPolicy";
 
 export const OPENAI_TRANSLATION_MODEL = "gpt-realtime-translate" as const;
-export const TRANSLATION_PILOT_SECONDS = 120;
+// Keep the existing response field and import compatible; this is a local cap,
+// not a guarantee that an upstream translation session lasts this long.
+export const TRANSLATION_PILOT_SECONDS = TRANSLATION_MAX_SECONDS;
 const TOKEN_URL =
   "https://api.openai.com/v1/realtime/translations/client_secrets";
-const WINDOW_MS = 5 * 60_000;
 const grants = new Map<
   string,
   { attempts: number; until: number; pending: boolean }
@@ -61,14 +68,13 @@ export async function createOpenaiTranslationSession(userId: number) {
         message:
           "Translation session requests are busy. Please try again later.",
       });
-    grant = { attempts: 0, until: now + WINDOW_MS, pending: false };
+    grant = { attempts: 0, until: now + TRANSLATION_START_WINDOW_MS, pending: false };
     grants.set(identity, grant);
   }
-  if (grant.attempts >= 3)
+  if (grant.attempts >= TRANSLATION_MAX_START_REQUESTS)
     throw new TRPCError({
       code: "TOO_MANY_REQUESTS",
-      message:
-        "The trial allows three session requests per five minutes. Please wait before starting again.",
+      message: TRANSLATION_START_LIMIT_MESSAGE,
     });
   grant.attempts += 1;
   grant.pending = true;

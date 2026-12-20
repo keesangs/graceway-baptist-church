@@ -2,13 +2,17 @@
  * No microphone, recording, network, credentials or playback/monitoring here.
  */
 class OpenaiDiscordCapture extends AudioWorkletProcessor {
-  constructor() {
+  constructor(options) {
     super();
-    this.active = sampleRate === 48000;
+    this.maxBatches = options?.processorOptions?.maxBatches;
+    this.active =
+      sampleRate === 48000 &&
+      Number.isSafeInteger(this.maxBatches) &&
+      this.maxBatches > 0;
     this.frames = 0;
     this.batches = 0;
-    this.buffer = new ArrayBuffer(38400);
-    this.pcm = new DataView(this.buffer);
+    this.buffer = this.active ? new ArrayBuffer(38400) : null;
+    this.pcm = this.buffer ? new DataView(this.buffer) : null;
     this.port.onmessage = event => {
       if (event.data && event.data.type === "stop") {
         this.active = false;
@@ -44,7 +48,7 @@ class OpenaiDiscordCapture extends AudioWorkletProcessor {
         this.port.postMessage(completed, [completed]);
         this.frames = 0;
         this.batches += 1;
-        if (this.batches >= 600) {
+        if (this.batches >= this.maxBatches) {
           this.active = false;
           this.buffer = null;
           this.pcm = null;

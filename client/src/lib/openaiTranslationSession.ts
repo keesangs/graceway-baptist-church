@@ -1,3 +1,9 @@
+import {
+  TRANSLATION_MAX_SECONDS,
+  TRANSLATION_DURATION_LABEL,
+  TRANSLATION_START_LIMIT_MESSAGE,
+} from "@shared/openaiTranslationPolicy";
+
 export type TranslationCredential = {
   clientSecret: string;
   expiresAt: number;
@@ -40,7 +46,8 @@ export type TrialState = {
 };
 const MODEL = "gpt-realtime-translate";
 const CALLS_URL = "https://api.openai.com/v1/realtime/translations/calls";
-export const PILOT_MAX_SECONDS = 120;
+// Compatibility export for existing callers; the former pilot is now worship-length.
+export const PILOT_MAX_SECONDS = TRANSLATION_MAX_SECONDS;
 const CAPTION_LIMIT = 6000;
 
 class SafeHandshakeError extends Error {
@@ -125,7 +132,7 @@ const SAFE_SESSION_ERRORS = new Set([
   "OpenAI API key is not configured. Add GRACEWAY_OPENAI_API_KEY through the project secret settings.",
   "A translation session request is already in progress. Wait before trying again.",
   "Translation session requests are busy. Please try again later.",
-  "The trial allows three session requests per five minutes. Please wait before starting again.",
+  TRANSLATION_START_LIMIT_MESSAGE,
   "OpenAI rejected the API key. Check the project key in secret settings.",
   "This OpenAI project cannot access gpt-realtime-translate. Check model access and API billing.",
   "OpenAI quota or rate limit was reached. Check API billing and try again later.",
@@ -269,7 +276,7 @@ export class OpenaiTranslationSession {
     this.cap = setTimeout(() => {
       if (this.current(id))
         this.stop(
-          "The two-minute trial limit was reached. Start again only when ready."
+          `The ${TRANSLATION_DURATION_LABEL} translation limit was reached. Start again only when ready.`
         );
     }, PILOT_MAX_SECONDS * 1000);
     let stage: TrialStage = "browser_check";

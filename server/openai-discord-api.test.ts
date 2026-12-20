@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { TRPCError } from "@trpc/server";
 import type { TrpcContext } from "./_core/context";
 import {
+  RELAY_MAX_BATCHES,
   RELAY_MAX_UPLOAD_BATCHES,
   RELAY_PCM_BYTES,
   RELAY_UPLOAD_BODY_BYTES,
@@ -64,6 +65,7 @@ describe("administrator Discord audio ingress", () => {
   it("exports bounded upload constants", () => {
     expect(RELAY_MAX_UPLOAD_BATCHES).toBe(3);
     expect(RELAY_UPLOAD_BODY_BYTES).toBe(163840);
+    expect(RELAY_MAX_BATCHES).toBe(18_000);
   });
   for (const role of [null, "user"] as const)
     it(`rejects all relay operations for ${role}`, async () => {
@@ -126,7 +128,7 @@ describe("administrator Discord audio ingress", () => {
       { ...input(), pcmBase64: "!".repeat(51200) },
       { ...input(), pcmBase64: "=".repeat(51200) },
       { ...input(), sequence: -1 },
-      { ...input(), sequence: 600 },
+      { ...input(), sequence: RELAY_MAX_BATCHES },
       { ...input(), sequence: 0.5 },
       { ...input(), targetLanguage: "ko" },
       { ...input(), sessionId: "not-a-uuid" },
@@ -135,6 +137,10 @@ describe("administrator Discord audio ingress", () => {
         code: "BAD_REQUEST",
       });
     expect(runtime.append).not.toHaveBeenCalled();
+  });
+  it.each([600, RELAY_MAX_BATCHES - 1])("accepts single sequence %i beyond the old pilot boundary", async sequence => {
+    await openaiTranslationRouter.createCaller(context()).appendRelay({ sessionId, ...batch(sequence) });
+    expect(runtime.append).toHaveBeenCalledWith(7, sessionId, sequence, Buffer.alloc(RELAY_PCM_BYTES, sequence % 256));
   });
   it("rejects cross-site requests for every relay operation even with an administrator cookie", async () => {
     const ctx = context("admin", { "sec-fetch-site": "cross-site" });
@@ -178,7 +184,7 @@ describe("bounded grouped Discord audio appends", () => {
   for (const count of [1, 2, 3])
     it(`awaits ${count} ordered runtime calls and returns only the final owned snapshot`, async () => {
       const ctx = context("admin", { "sec-fetch-site": "same-site" });
-      const start = 600 - count;
+      const start = RELAY_MAX_BATCHES - count;
       runtime.append.mockImplementation(async (_owner, _id, sequence) =>
         snapshot(sequence + 1)
       );
@@ -194,7 +200,7 @@ describe("bounded grouped Discord audio appends", () => {
           start + index,
           Buffer.alloc(RELAY_PCM_BYTES, (start + index) % 256)
         );
-      expect(result).toEqual(snapshot(600));
+      expect(result).toEqual(snapshot(RELAY_MAX_BATCHES));
       expect(runtime.status).not.toHaveBeenCalled();
       expect(ctx.res.setHeader).toHaveBeenCalledWith(
         "Cache-Control",
@@ -236,7 +242,7 @@ describe("bounded grouped Discord audio appends", () => {
   ];
   const invalidLastBatches: [string, unknown][] = [
     ["negative sequence", { ...batch(2), sequence: -1 }],
-    ["sequence 600", batch(600)],
+    [`sequence ${RELAY_MAX_BATCHES}`, batch(RELAY_MAX_BATCHES)],
     ["fractional sequence", { ...batch(2), sequence: 2.5 }],
     ["string sequence", { ...batch(2), sequence: "2" }],
     ["NaN sequence", { ...batch(2), sequence: Number.NaN }],
@@ -286,11 +292,11 @@ describe("bounded grouped Discord audio appends", () => {
       ).rejects.toMatchObject({ code: "BAD_REQUEST" });
       expect(runtime.append).not.toHaveBeenCalled();
     });
-  it("rejects a group whose final consecutive sequence exceeds 599 before the first call", async () => {
+  it("rejects a group whose final consecutive sequence exceeds the session limit before the first call", async () => {
     await expect(
       openaiTranslationRouter
         .createCaller(context())
-        .appendRelayBatches(group(3, 598))
+        .appendRelayBatches(group(3, RELAY_MAX_BATCHES - 2))
     ).rejects.toMatchObject({ code: "BAD_REQUEST" });
     expect(runtime.append).not.toHaveBeenCalled();
   });

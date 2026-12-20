@@ -1,6 +1,7 @@
 import {
   RELAY_BASE64_LENGTH,
   RELAY_BATCH_MS,
+  RELAY_MAX_BATCHES,
   RELAY_MAX_SECONDS,
   RELAY_MAX_UPLOAD_BATCHES,
   RELAY_PCM_BYTES,
@@ -8,6 +9,7 @@ import {
   RELAY_UPLOAD_BODY_BYTES,
   type RelaySnapshot,
 } from "@shared/openaiDiscordRelay";
+import { TRANSLATION_DURATION_LABEL } from "@shared/openaiTranslationPolicy";
 
 export type { RelaySnapshot } from "@shared/openaiDiscordRelay";
 
@@ -18,10 +20,9 @@ export type RelayTransportStats = {
   lastUploadBatchCount: number;
 };
 
-const WORKLET_URL = "/openai-discord-capture.js";
+const WORKLET_URL = "/openai-discord-capture.js?v=worship-60m";
 const WORKLET_NAME = "openai-discord-capture";
 const MAX_PENDING_BATCHES = 6;
-const MAX_BATCHES = RELAY_MAX_SECONDS * 5;
 const UPLOAD_TIMEOUT_MS = 3_000;
 const SETUP_TIMEOUT_MS = 10_000;
 const MESSAGES = {
@@ -47,8 +48,7 @@ const MESSAGES = {
     "Discord audio delivery timed out. The relay was stopped; the pending batch will not be retried or replayed.",
   stopped:
     "Direct Discord audio relay stopped. No automatic reconnect or replay.",
-  capped:
-    "The two-minute Discord audio limit was reached. Start again only when ready.",
+  capped: `The ${TRANSLATION_DURATION_LABEL} Discord audio limit was reached. Start again only when ready.`,
   cancelled:
     "Discord audio relay start was cancelled. No translation should be started.",
   disposed:
@@ -172,8 +172,15 @@ export class OpenaiDiscordRelay {
       // Never display arbitrary response messages, tokens or provider bodies.
       message: PHASE_MESSAGES[value.phase],
       bufferedMs: Math.min(120_000, Math.floor(value.bufferedMs)),
-      silenceFrames: Math.min(6_000, Math.floor(value.silenceFrames)),
-      receivedBatches: Math.min(MAX_BATCHES, Math.floor(value.receivedBatches)),
+      // Cumulative 20 ms silence frames, not a larger audio queue.
+      silenceFrames: Math.min(
+        (RELAY_MAX_SECONDS * 1_000) / 20,
+        Math.floor(value.silenceFrames)
+      ),
+      receivedBatches: Math.min(
+        RELAY_MAX_BATCHES,
+        Math.floor(value.receivedBatches)
+      ),
     };
   }
 
@@ -451,6 +458,7 @@ export class OpenaiDiscordRelay {
         channelCount: 2,
         channelCountMode: "max",
         channelInterpretation: "discrete",
+        processorOptions: { maxBatches: RELAY_MAX_BATCHES },
       });
       run.mute = context.createGain();
       run.mute.gain.value = 0;
@@ -482,7 +490,7 @@ export class OpenaiDiscordRelay {
       this.finish(run, "error", MESSAGES.invalidBatch);
       return;
     }
-    if (run.nextSequence >= MAX_BATCHES) {
+    if (run.nextSequence >= RELAY_MAX_BATCHES) {
       this.finish(run, "stopped", MESSAGES.capped);
       return;
     }

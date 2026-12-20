@@ -6,6 +6,10 @@ import {
 } from "@/lib/openaiDiscordRelay";
 import type { RelaySnapshot } from "@shared/openaiDiscordRelay";
 import {
+  TRANSLATION_MAX_START_REQUESTS,
+  TRANSLATION_START_WINDOW_MS,
+} from "@shared/openaiTranslationPolicy";
+import {
   OpenaiTranslationSession,
   PILOT_MAX_SECONDS,
   type TrialState,
@@ -40,6 +44,10 @@ const STAGE_LABELS: Record<TrialStage, string> = {
   connecting: "WebRTC connectivity",
 };
 
+function durationClock(seconds: number) {
+  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+}
+
 export default function OpenAiTranslationTrial() {
   const status = trpc.openaiTranslation.status.useQuery(undefined, {
     staleTime: 30_000,
@@ -50,26 +58,11 @@ export default function OpenAiTranslationTrial() {
   });
   const mutationRef = useRef(mutation);
   mutationRef.current = mutation;
-  const beginRelay = trpc.openaiTranslation.beginRelay.useMutation({
-    retry: false,
-  });
-  const appendRelay = trpc.openaiTranslation.appendRelay.useMutation({
-    retry: false,
-  });
-  const appendRelayBatches =
-    trpc.openaiTranslation.appendRelayBatches.useMutation({
-      retry: false,
-    });
-  const stopRelay = trpc.openaiTranslation.stopRelay.useMutation({
-    retry: false,
-  });
-  const relayApi = useRef({
-    beginRelay,
-    appendRelay,
-    appendRelayBatches,
-    stopRelay,
-  });
-  relayApi.current = { beginRelay, appendRelay, appendRelayBatches, stopRelay };
+  // Use the same authenticated transport without React Query mutation caching:
+  // its default five-minute retention would keep completed base64 audio uploads.
+  const relayClient = trpc.useUtils().client;
+  const relayApi = useRef(relayClient.openaiTranslation);
+  relayApi.current = relayClient.openaiTranslation;
   const relay = useRef<OpenaiDiscordRelay | null>(null);
   const [broadcast, setBroadcast] = useState(false);
   const broadcasting = useRef(false);
@@ -210,19 +203,19 @@ export default function OpenAiTranslationTrial() {
     void refreshInputs();
     relay.current = new OpenaiDiscordRelay({
       begin: sessionId =>
-        relayApi.current.beginRelay.mutateAsync({
+        relayApi.current.beginRelay.mutate({
           sessionId,
           acknowledgeDiscordBroadcast: true,
         }),
       append: (sessionId, sequence, pcmBase64) =>
-        relayApi.current.appendRelay.mutateAsync({
+        relayApi.current.appendRelay.mutate({
           sessionId,
           sequence,
           pcmBase64,
         }),
       appendBatches: (sessionId, batches) =>
-        relayApi.current.appendRelayBatches.mutateAsync({ sessionId, batches }),
-      stop: sessionId => relayApi.current.stopRelay.mutateAsync({ sessionId }),
+        relayApi.current.appendRelayBatches.mutate({ sessionId, batches }),
+      stop: sessionId => relayApi.current.stopRelay.mutate({ sessionId }),
       onTransport: next => {
         if (!disposed) setRelayTransport(next);
       },
@@ -424,8 +417,16 @@ export default function OpenAiTranslationTrial() {
             <span className="mt-1 block text-xs text-[#607A91]">
               The website does not save audio or captions. OpenAI’s processing
               policies apply. Published rate: $0.034 per audio minute. This
-              browser stops after two minutes; it is not a provider-enforced
-              spending limit.
+              session runs for up to {PILOT_MAX_SECONDS / 60} minutes; usage
+              charges continue until Stop or a connection ends. This is not a
+              provider-enforced spending limit. OpenAI or network conditions may
+              end a session earlier.
+            </span>
+            <span className="mt-1 block text-xs text-[#607A91]">
+              Website start limit: {TRANSLATION_MAX_START_REQUESTS} requests per
+              administrator per {TRANSLATION_START_WINDOW_MS / 60_000} minutes.
+              Failed or cancelled credential requests also count. No automatic
+              restart or replay.
             </span>
           </span>
         </label>
@@ -491,7 +492,8 @@ export default function OpenAiTranslationTrial() {
             className="text-sm tabular-nums text-[#607A91]"
             aria-label="Translation trial timer"
           >
-            {state.elapsedSeconds} / {PILOT_MAX_SECONDS} seconds
+            {durationClock(state.elapsedSeconds)} /{" "}
+            {durationClock(PILOT_MAX_SECONDS)} (min:sec)
           </span>
         </div>
         <div

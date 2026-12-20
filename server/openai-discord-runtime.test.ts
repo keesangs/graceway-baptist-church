@@ -1,12 +1,42 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { randomUUID } from "node:crypto";
 import type { AudioResource } from "@discordjs/voice";
-import { RELAY_PCM_BYTES } from "../shared/openaiDiscordRelay";
+import { RELAY_BATCH_MS, RELAY_MAX_BATCHES, RELAY_MAX_SECONDS, RELAY_PCM_BYTES } from "../shared/openaiDiscordRelay";
+import { TRANSLATION_DURATION_LABEL } from "../shared/openaiTranslationPolicy";
 
 const state = vi.hoisted(() => ({
   clients: [] as any[], connections: [] as any[], players: [] as any[],
   spoken: [] as string[], synthesisHold: undefined as Promise<void> | undefined,
+  syntheticEncoder: false,
 }));
+vi.mock("./openaiDiscordAudio", async importOriginal => {
+  const actual = await importOriginal<typeof import("./openaiDiscordAudio")>();
+  type Options = ConstructorParameters<typeof actual.OpenaiDiscordAudio>[0];
+  // Duration/sequence regressions do not need 18,000 real Opus worker jobs.
+  // Existing lifecycle/retirement tests below still use the actual encoder.
+  class SyntheticEncoder {
+    ready = Promise.resolve();
+    resource: AudioResource | undefined;
+    bufferedMs = 0;
+    silenceFrames = 0;
+    private batches = 0;
+    constructor(private options: Options) {}
+    async append() {
+      this.batches += 1;
+      if (this.batches === 2) {
+        const resource = { ended: false, playStream: { destroy: () => { resource.ended = true; } } };
+        this.resource = resource as unknown as AudioResource;
+        this.options.onPlayable(this.resource);
+      }
+    }
+    async close() { this.resource?.playStream.destroy(); }
+  }
+  return { OpenaiDiscordAudio: class {
+    constructor(options: Options) {
+      return state.syntheticEncoder ? new SyntheticEncoder(options) : new actual.OpenaiDiscordAudio(options);
+    }
+  } };
+});
 vi.mock("./discordChannelPreferences", () => ({ readChannelPreferences: vi.fn().mockResolvedValue(null), saveChannelPreferences: vi.fn() }));
 vi.mock("discord.js", async () => {
   const { EventEmitter } = await import("node:events");
@@ -71,12 +101,13 @@ async function retirement() {
 }
 beforeEach(async () => {
   vi.resetModules(); state.clients.length = 0; state.connections.length = 0; state.players.length = 0; state.spoken.length = 0; state.synthesisHold = undefined;
+  state.syntheticEncoder = false;
   const preferences = await import("./discordChannelPreferences");
   vi.mocked(preferences.readChannelPreferences).mockResolvedValue(null);
   vi.stubEnv("DISCORD_BOT_TOKEN", "synthetic-token"); vi.stubEnv("DISCORD_TTS_BOT_ENABLED", "true");
   bot = await import("./discordBot");
 });
-afterEach(async () => { vi.useRealTimers(); await bot.stopDiscordTtsBot(); vi.unstubAllEnvs(); vi.restoreAllMocks(); });
+afterEach(async () => { await bot.stopDiscordTtsBot(); vi.useRealTimers(); vi.unstubAllEnvs(); vi.restoreAllMocks(); });
 
 describe("OpenAI Discord relay runtime", () => {
   it("requires already connected, actual Ready and idle runtime; never starts a client", async () => {
@@ -252,7 +283,7 @@ describe("OpenAI Discord relay runtime", () => {
     }
   });
 
-  it("has a 25s initial grace, 3s after-first-batch ingress watchdog, and independent 120s cap", async () => {
+  it("keeps the 25s initial grace and 3s after-first-batch ingress watchdog", async () => {
     await bot.startDiscordTtsBot(); const id = await startRelay();
     let now = Date.now();
     const clock = vi.spyOn(Date, "now").mockReturnValue(now + 24_800);
@@ -265,10 +296,53 @@ describe("OpenAI Discord relay runtime", () => {
     now = Date.now();
     const idleClock = vi.spyOn(Date, "now").mockReturnValue(now + 3_100);
     await vi.waitFor(() => expect(bot.getOpenaiDiscordRelayStatus(1).message).toContain("ingress"));
-    idleClock.mockRestore(); await retirement(); const capped = await startRelay();
-    now = Date.now();
-    vi.spyOn(Date, "now").mockReturnValue(now + 120_001);
-    await vi.waitFor(() => expect(bot.getOpenaiDiscordRelayStatus(1)).toMatchObject({ sessionId: capped, phase: "stopped", message: expect.stringContaining("120-second") }));
+    idleClock.mockRestore();
+  });
+
+  it("streams beyond two minutes and sequence 599, then stops exactly at the independent 60-minute cap with recent ingress", async () => {
+    state.syntheticEncoder = true;
+    vi.useFakeTimers();
+    const start = 1_800_000_000_000;
+    const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+    await bot.startDiscordTtsBot(); const id = await startRelay();
+    const payload = pcm();
+    const oldPilotBatches = (120 * 1_000) / RELAY_BATCH_MS;
+    for (let sequence = 0; sequence <= oldPilotBatches; sequence += 1) {
+      clock.mockReturnValue(start + sequence * RELAY_BATCH_MS);
+      await bot.appendOpenaiDiscordRelay(1, id, sequence, payload);
+      await vi.advanceTimersByTimeAsync(RELAY_BATCH_MS);
+    }
+    expect(bot.getOpenaiDiscordRelayStatus(1)).toMatchObject({ phase: "streaming", receivedBatches: oldPilotBatches + 1 });
+    expect(state.players[0].play).toHaveBeenCalledTimes(1);
+
+    // Refresh ingress just before the hour instead of encoding an hour of PCM.
+    // The duration cap must fire while ingress is still younger than 3 seconds.
+    clock.mockReturnValue(start + RELAY_MAX_SECONDS * 1_000 - 100);
+    await bot.appendOpenaiDiscordRelay(1, id, oldPilotBatches + 1, payload);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(bot.getOpenaiDiscordRelayStatus(1).phase).toBe("streaming");
+    clock.mockReturnValue(start + RELAY_MAX_SECONDS * 1_000);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(bot.getOpenaiDiscordRelayStatus(1)).toMatchObject({
+      sessionId: id, phase: "stopped", message: `Discord relay reached its ${TRANSLATION_DURATION_LABEL} limit.`,
+    });
+    await expect(bot.appendOpenaiDiscordRelay(1, id, oldPilotBatches + 2, payload)).rejects.toThrow();
+    expect(state.players[0].play).toHaveBeenCalledTimes(1);
+    expect(state.connections[0].rejoin).not.toHaveBeenCalled();
+  });
+
+  it("rejects append at the exact duration cap even before its watchdog interval executes", async () => {
+    state.syntheticEncoder = true;
+    vi.useFakeTimers();
+    const start = 1_800_000_000_000;
+    const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+    await bot.startDiscordTtsBot(); const id = await startRelay();
+    clock.mockReturnValue(start + RELAY_MAX_SECONDS * 1_000 - 1);
+    await bot.appendOpenaiDiscordRelay(1, id, 0, pcm());
+    clock.mockReturnValue(start + RELAY_MAX_SECONDS * 1_000);
+    await expect(bot.appendOpenaiDiscordRelay(1, id, 1, pcm())).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    expect(bot.getOpenaiDiscordRelayStatus(1).phase).toBe("error");
+    expect(RELAY_MAX_BATCHES * RELAY_BATCH_MS).toBe(RELAY_MAX_SECONDS * 1_000);
   });
 
   it("rejects instant bulk upload past 1.2s credit and validates bounded tombstones", async () => {

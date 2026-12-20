@@ -6,7 +6,12 @@ import {
   OpenaiDiscordRelay,
   type RelayTransportStats,
 } from "../client/src/lib/openaiDiscordRelay";
-import type { RelaySnapshot } from "../shared/openaiDiscordRelay";
+import {
+  RELAY_BATCH_MS,
+  RELAY_MAX_BATCHES,
+  RELAY_MAX_SECONDS,
+  type RelaySnapshot,
+} from "../shared/openaiDiscordRelay";
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -208,12 +213,14 @@ describe("direct remote English Discord audio client", () => {
     expect(captures).toHaveLength(1);
   });
 
-  it("attaches only the passed stream using the fixed worklet URL and a silent graph", async () => {
+  it("attaches only the passed stream using the cache-busted worklet URL, shared batch cap and a silent graph", async () => {
     await relay.start();
     await relay.attach(remote.stream);
     const context = contexts[0];
     const capture = captures[0];
-    expect(load).toHaveBeenCalledWith("/openai-discord-capture.js");
+    expect(load).toHaveBeenCalledWith(
+      "/openai-discord-capture.js?v=worship-60m"
+    );
     expect(context.createMediaStreamSource).toHaveBeenCalledWith(remote.stream);
     expect(capture.name).toBe("openai-discord-capture");
     expect(capture.options).toMatchObject({
@@ -222,6 +229,7 @@ describe("direct remote English Discord audio client", () => {
       outputChannelCount: [2],
       channelCountMode: "max",
       channelInterpretation: "discrete",
+      processorOptions: { maxBatches: 18_000 },
     });
     expect(context.source.connect).toHaveBeenCalledWith(capture);
     expect(capture.connect).toHaveBeenCalledWith(context.mute);
@@ -956,29 +964,93 @@ describe("direct remote English Discord audio client", () => {
     });
   });
 
-  it("caps grouped upload sequences at 0 through 599 without ever sending sequence 600", async () => {
-    const { appendBatches, transport } = groupedRelay();
+  it("delivers all 18,000 real grouped PCM encodings in order and caps before sequence 18,000 without enlarging queues", async () => {
+    const received: number[] = [];
+    let requests = 0;
+    let active = 0;
+    let maximumActive = 0;
+    let maximumWaiting = 0;
+    let maximumGroup = 0;
+    let maximumPendingMs = 0;
+    let lastTransport: RelayTransportStats | undefined;
+    // Keep the real encoder and request path, but do not retain 900 MB of base64
+    // in vi.fn call history. Existing small tests inspect every wire field.
+    relay = new OpenaiDiscordRelay({
+      begin,
+      append,
+      appendBatches: async (id, batches) => {
+        requests += 1;
+        active += 1;
+        maximumActive = Math.max(maximumActive, active);
+        maximumGroup = Math.max(maximumGroup, batches.length);
+        expect(batches.length).toBeGreaterThanOrEqual(1);
+        expect(batches.length).toBeLessThanOrEqual(3);
+        expect(
+          JSON.stringify({ sessionId: id, batches }).length
+        ).toBeLessThanOrEqual(163_840);
+        for (const value of batches) {
+          expect(value.sequence).toBe(received.length);
+          expect(value.pcmBase64).toHaveLength(51_200);
+          received.push(value.sequence);
+        }
+        await Promise.resolve();
+        active -= 1;
+        return snapshot(id, "streaming", batches.at(-1)!.sequence + 1);
+      },
+      stop,
+      onState: value => states.push(value),
+      onError,
+      onTransport: stats => {
+        lastTransport = stats;
+        maximumPendingMs = Math.max(maximumPendingMs, stats.pendingUploadMs);
+        const run = (relay as unknown as { run: { queue: unknown[] } | null })
+          .run;
+        maximumWaiting = Math.max(maximumWaiting, run?.queue.length ?? 0);
+      },
+    });
+    expect(RELAY_MAX_BATCHES).toBe(18_000);
+    expect(RELAY_MAX_BATCHES * RELAY_BATCH_MS).toBe(60 * 60_000);
     await relay.start();
     await relay.attach(remote.stream);
-    for (let index = 0; index < 200; index++) {
-      emit();
-      emit();
-      emit();
+    const oldHandler = captures[0].port.onmessage!;
+    const pcm = batch();
+    // Six live chunks at a time exercise immediate upload and grouped draining;
+    // all 18,000 batches still pass through enqueue, encode and acknowledgement.
+    for (let index = 0; index < RELAY_MAX_BATCHES; index += 6) {
+      for (let offset = 0; offset < 6; offset++) emit(pcm);
       await flush();
     }
-    expect(
-      appendBatches.mock.calls.flatMap(call =>
-        call[1].map(value => value.sequence)
-      )
-    ).toEqual(Array.from({ length: 600 }, (_, index) => index));
-    const count = appendBatches.mock.calls.length;
-    emit();
+    expect(received).toEqual(
+      Array.from({ length: 18_000 }, (_, index) => index)
+    );
+    expect(states.at(-1)).toMatchObject({
+      phase: "streaming",
+      receivedBatches: 18_000,
+    });
+    expect(maximumActive).toBe(1);
+    expect(active).toBe(0);
+    expect(maximumWaiting).toBeLessThanOrEqual(6);
+    expect(maximumGroup).toBe(3);
+    expect(maximumPendingMs).toBeLessThanOrEqual(1_800);
+    expect(stop).not.toHaveBeenCalled();
+    const count = requests;
+    emit(pcm);
     await flush();
-    expect(appendBatches).toHaveBeenCalledTimes(count);
-    expect(transport.at(-1)?.pendingUploadMs).toBe(0);
-    expect(states.at(-1)?.phase).toBe("stopped");
+    expect(requests).toBe(count);
+    expect(lastTransport?.pendingUploadMs).toBe(0);
+    expect(states.at(-1)).toMatchObject({
+      phase: "stopped",
+      receivedBatches: 18_000,
+    });
+    expect(states.at(-1)?.message).toContain("60-minute");
+    oldHandler({ data: pcm });
+    await vi.advanceTimersByTimeAsync(RELAY_MAX_SECONDS * 1_000);
+    expect(requests).toBe(count);
+    expect(append).not.toHaveBeenCalled();
+    expect(stop).toHaveBeenCalledTimes(1);
+    expect(begin).toHaveBeenCalledTimes(1);
     expect(onError).not.toHaveBeenCalled();
-  });
+  }, 120_000);
 
   it("does not let a transport consumer Stop at request publication launch another upload", async () => {
     const { appendBatches, onTransport, transport } = groupedRelay();
@@ -1215,36 +1287,123 @@ describe("direct remote English Discord audio client", () => {
     expect(JSON.stringify(states)).not.toContain("private-provider");
   });
 
-  it("caps sequences at 0 through 599 without sending batch 600", async () => {
+  it("continues real legacy delivery beyond 120 seconds and sequence 600, then Stop cancels pending delivery without replay", async () => {
     await relay.start();
     await relay.attach(remote.stream);
-    for (let index = 0; index < 600; index++) {
+    const startedAt = Date.now();
+    const handler = captures[0].port.onmessage!;
+    const pcm = batch();
+    for (let index = 0; index < 605; index++) {
+      await vi.advanceTimersByTimeAsync(RELAY_BATCH_MS);
+      emit(pcm);
+      await flush();
+    }
+    expect(Date.now() - startedAt).toBe(121_000);
+    expect(append.mock.calls.map(call => call[1])).toEqual(
+      Array.from({ length: 605 }, (_, index) => index)
+    );
+    expect(states.at(-1)).toMatchObject({
+      phase: "streaming",
+      receivedBatches: 605,
+    });
+    expect(stop).not.toHaveBeenCalled();
+    const delivery = deferred<RelaySnapshot>();
+    append.mockReturnValueOnce(delivery.promise);
+    emit(pcm);
+    emit(pcm);
+    relay.stop();
+    const stateCount = states.length;
+    delivery.resolve(snapshot(begin.mock.calls[0][0], "streaming", 606));
+    handler({ data: pcm });
+    await vi.advanceTimersByTimeAsync(RELAY_MAX_SECONDS * 1_000);
+    expect(append).toHaveBeenCalledTimes(606);
+    expect(append.mock.calls.at(-1)?.[1]).toBe(605);
+    expect(states).toHaveLength(stateCount);
+    expect(states.at(-1)?.phase).toBe("stopped");
+    expect(stop).toHaveBeenCalledTimes(1);
+    expect(begin).toHaveBeenCalledTimes(1);
+    expect(captures[0].port.postMessage).toHaveBeenCalledWith({ type: "stop" });
+    expect(onError).not.toHaveBeenCalled();
+  }, 15_000);
+
+  it("caps legacy delivery after sequence 17,999 without sending sequence 18,000", async () => {
+    await relay.start();
+    await relay.attach(remote.stream);
+    // The full grouped test exercises every sequence. Fast-forward this second
+    // callback path's counter to check the same final bound without re-encoding.
+    const run = (relay as unknown as { run: { nextSequence: number } }).run;
+    run.nextSequence = RELAY_MAX_BATCHES - 2;
+    for (let index = 0; index < 2; index++) {
       emit();
       await flush();
     }
-    expect(append).toHaveBeenCalledTimes(600);
-    expect(append.mock.calls.map(call => call[1])).toEqual(
-      Array.from({ length: 600 }, (_, index) => index)
-    );
+    expect(append.mock.calls.map(call => call[1])).toEqual([17_998, 17_999]);
+    expect(states.at(-1)).toMatchObject({
+      phase: "streaming",
+      receivedBatches: 18_000,
+    });
     emit();
     await flush();
-    expect(append).toHaveBeenCalledTimes(600);
+    expect(append).toHaveBeenCalledTimes(2);
     expect(states.at(-1)?.phase).toBe("stopped");
+    expect(states.at(-1)?.message).toContain("60-minute");
+    expect(stop).toHaveBeenCalledTimes(1);
+    expect(onError).not.toHaveBeenCalled();
+  });
+
+  it("displays cumulative silence beyond two minutes up to 180,000 frames without expanding the buffer display clamp", async () => {
+    begin.mockImplementationOnce(async (id: string) => ({
+      ...snapshot(id),
+      bufferedMs: 999_999,
+      silenceFrames: 6_001.9,
+      receivedBatches: 601.9,
+    }));
+    await relay.start();
+    expect(states.at(-1)).toMatchObject({
+      bufferedMs: 120_000,
+      silenceFrames: 6_001,
+      receivedBatches: 601,
+    });
+    await relay.attach(remote.stream);
+    append.mockImplementationOnce(async (id: string) => ({
+      ...snapshot(id, "streaming"),
+      bufferedMs: 999_999,
+      silenceFrames: 999_999,
+      receivedBatches: 99_999,
+    }));
+    emit();
+    await flush();
+    expect(states.at(-1)).toMatchObject({
+      bufferedMs: 120_000,
+      silenceFrames: 180_000,
+      receivedBatches: 18_000,
+    });
     expect(onError).not.toHaveBeenCalled();
   });
 
   it("stops at the wall-clock cap and cleans nodes, port and context without stopping tracks", async () => {
     await relay.start();
     await relay.attach(remote.stream);
-    await vi.advanceTimersByTimeAsync(120_000);
-    expect(states.at(-1)?.message).toContain("two-minute");
+    expect(RELAY_MAX_SECONDS).toBe(3_600);
+    await vi.advanceTimersByTimeAsync(3_600_000 - 1);
+    expect(states.at(-1)?.phase).toBe("buffering");
+    expect(stop).not.toHaveBeenCalled();
+    emit();
+    await flush();
+    expect(states.at(-1)?.phase).toBe("streaming");
+    const handler = captures[0].port.onmessage!;
+    await vi.advanceTimersByTimeAsync(1);
+    expect(states.at(-1)?.phase).toBe("stopped");
+    expect(states.at(-1)?.message).toContain("60-minute");
     expect(captures[0].port.postMessage).toHaveBeenCalledWith({ type: "stop" });
     expect(captures[0].port.close).toHaveBeenCalledTimes(1);
     expect(contexts[0].source.disconnect).toHaveBeenCalledTimes(1);
     expect(captures[0].disconnect).toHaveBeenCalledTimes(1);
     expect(contexts[0].mute.disconnect).toHaveBeenCalledTimes(1);
     expect(contexts[0].close).toHaveBeenCalledTimes(1);
+    handler({ data: batch() });
     await vi.advanceTimersByTimeAsync(300_000);
+    expect(append).toHaveBeenCalledTimes(1);
     expect(begin).toHaveBeenCalledTimes(1);
     expect(stop).toHaveBeenCalledTimes(1);
   });
@@ -1284,14 +1443,22 @@ describe("direct remote English Discord audio client", () => {
 });
 
 type SyntheticProcessor = {
+  active: boolean;
+  batches: number;
+  frames: number;
+  buffer: ArrayBuffer | null;
+  pcm: DataView | null;
   port: {
     postMessage: ReturnType<typeof vi.fn>;
     onmessage: null | ((event: { data: unknown }) => void);
   };
   process: (inputs: Float32Array[][], outputs: Float32Array[][]) => boolean;
 };
-function worklet(rate = 48_000): SyntheticProcessor {
-  let Processor!: new () => SyntheticProcessor;
+function worklet(
+  rate = 48_000,
+  ...options: [] | [unknown]
+): SyntheticProcessor {
+  let Processor!: new (options?: unknown) => SyntheticProcessor;
   class Base {
     port = { postMessage: vi.fn(), onmessage: null };
   }
@@ -1313,7 +1480,11 @@ function worklet(rate = 48_000): SyntheticProcessor {
       },
     }
   );
-  return new Processor();
+  return new Processor(
+    options.length
+      ? options[0]
+      : { processorOptions: { maxBatches: RELAY_MAX_BATCHES } }
+  );
 }
 
 describe("actual remote PCM AudioWorklet (VM, synthetic inputs only)", () => {
@@ -1397,16 +1568,92 @@ describe("actual remote PCM AudioWorklet (VM, synthetic inputs only)", () => {
     expect(processor.port.onmessage).toBeNull();
   });
 
-  it("rejects a non-48 kHz context and stops after 600 batches, never emitting batch 601", () => {
+  it("rejects a non-48 kHz context without emitting audio", () => {
     const unsupported = worklet(44_100);
     expect(unsupported.process([[new Float32Array(9_600)]], [])).toBe(false);
     expect(unsupported.port.postMessage).not.toHaveBeenCalled();
+    expect(unsupported.buffer).toBeNull();
+  });
+
+  it.each([
+    { label: "missing constructor options", options: undefined },
+    { label: "null constructor options", options: null },
+    { label: "missing processor options", options: {} },
+    { label: "null processor options", options: { processorOptions: null } },
+    { label: "missing maxBatches", options: { processorOptions: {} } },
+    ...[
+      0,
+      -1,
+      1.5,
+      NaN,
+      Infinity,
+      -Infinity,
+      Number.MAX_SAFE_INTEGER + 1,
+      "18000",
+      true,
+      {},
+      null,
+      undefined,
+    ].map(maxBatches => ({
+      label: `invalid maxBatches ${String(maxBatches)}`,
+      options: { processorOptions: { maxBatches } },
+    })),
+  ])(
+    "fails closed for $label instead of silently falling back to 600",
+    ({ options }) => {
+      const processor = worklet(48_000, options);
+      const output = new Float32Array(128).fill(1);
+      expect(processor.process([[new Float32Array(9_600)]], [[output]])).toBe(
+        false
+      );
+      expect(processor.port.postMessage).not.toHaveBeenCalled();
+      expect(processor.active).toBe(false);
+      expect(processor.buffer).toBeNull();
+      expect(processor.pcm).toBeNull();
+      expect(output.every(value => value === 0)).toBe(true);
+    }
+  );
+
+  it.each([1, 2, Number.MAX_SAFE_INTEGER])(
+    "honors a positive safe integer maxBatches=%s",
+    maxBatches => {
+      const processor = worklet(48_000, { processorOptions: { maxBatches } });
+      const pcm = new Float32Array(9_600);
+      expect(processor.process([[pcm]], [])).toBe(maxBatches !== 1);
+      expect(processor.port.postMessage).toHaveBeenCalledTimes(1);
+      if (maxBatches === 2) {
+        expect(processor.process([[pcm]], [])).toBe(false);
+        expect(processor.port.postMessage).toHaveBeenCalledTimes(2);
+      }
+    }
+  );
+
+  it("actually emits beyond batch 600, then stops exactly at the configured 18,000 bound without an extra or partial batch", () => {
     const processor = worklet();
     const pcm = new Float32Array(9_600);
-    for (let index = 0; index < 600; index++)
-      expect(processor.process([[pcm]], [])).toBe(index !== 599);
-    expect(processor.port.postMessage).toHaveBeenCalledTimes(600);
+    for (let index = 0; index < 601; index++)
+      expect(processor.process([[pcm]], [])).toBe(true);
+    expect(processor.port.postMessage).toHaveBeenCalledTimes(601);
+    expect(processor.batches).toBe(601);
+    expect(processor.active).toBe(true);
+    expect(processor.buffer?.byteLength).toBe(38_400);
+    // Exercise the real final two emissions without rendering 172 million
+    // synthetic frames solely to advance a monotonic counter.
+    processor.batches = RELAY_MAX_BATCHES - 2;
+    processor.port.postMessage.mockClear();
+    expect(processor.process([[pcm]], [])).toBe(true);
+    expect(processor.batches).toBe(17_999);
+    expect(processor.process([[new Float32Array(9_728)]], [])).toBe(false);
+    expect(processor.batches).toBe(18_000);
+    expect(processor.port.postMessage).toHaveBeenCalledTimes(2);
+    for (const [buffer, transfers] of processor.port.postMessage.mock.calls) {
+      expect(buffer.byteLength).toBe(38_400);
+      expect(transfers).toEqual([buffer]);
+    }
+    expect(processor.frames).toBe(0);
+    expect(processor.buffer).toBeNull();
+    expect(processor.pcm).toBeNull();
     expect(processor.process([[pcm]], [])).toBe(false);
-    expect(processor.port.postMessage).toHaveBeenCalledTimes(600);
-  });
+    expect(processor.port.postMessage).toHaveBeenCalledTimes(2);
+  }, 15_000);
 });

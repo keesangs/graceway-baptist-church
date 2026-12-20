@@ -11,6 +11,7 @@ import {
   RELAY_PCM_BYTES,
   RELAY_BASE64_LENGTH,
   RELAY_MAX_UPLOAD_BATCHES,
+  RELAY_MAX_BATCHES,
 } from "../shared/openaiDiscordRelay";
 import {
   createOpenaiTranslationSession,
@@ -20,7 +21,7 @@ import {
 const relayId = z.object({ sessionId: z.string().uuid() }).strict();
 const relayBatch = z
   .object({
-    sequence: z.number().int().min(0).max(599),
+    sequence: z.number().int().min(0).max(RELAY_MAX_BATCHES - 1),
     pcmBase64: z
       .string()
       .length(RELAY_BASE64_LENGTH)

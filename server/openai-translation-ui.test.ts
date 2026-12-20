@@ -10,6 +10,7 @@ import {
   waitFor,
 } from "@testing-library/react";
 import OpenAiTranslationTrial from "../client/src/components/OpenAiTranslationTrial";
+import { TRANSLATION_MAX_SECONDS } from "../shared/openaiTranslationPolicy";
 
 const originalVisibility = Object.getOwnPropertyDescriptor(
   document,
@@ -25,13 +26,17 @@ const mocks = vi.hoisted(() => ({
 }));
 vi.mock("@/lib/trpc", () => ({
   trpc: {
-    openaiTranslation: {
-      beginRelay: { useMutation: () => ({ mutateAsync: mocks.begin }) },
-      appendRelay: { useMutation: () => ({ mutateAsync: mocks.append }) },
-      appendRelayBatches: {
-        useMutation: () => ({ mutateAsync: mocks.appendBatches }),
+    useUtils: () => ({
+      client: {
+        openaiTranslation: {
+          beginRelay: { mutate: mocks.begin },
+          appendRelay: { mutate: mocks.append },
+          appendRelayBatches: { mutate: mocks.appendBatches },
+          stopRelay: { mutate: mocks.stop },
+        },
       },
-      stopRelay: { useMutation: () => ({ mutateAsync: mocks.stop }) },
+    }),
+    openaiTranslation: {
       relayStatus: { useQuery: () => ({ data: undefined, error: null }) },
       status: {
         useQuery: () => ({
@@ -86,11 +91,12 @@ beforeEach(() => {
   mocks.appendBatches.mockReset();
   mocks.stop.mockReset();
   mocks.mutateAsync.mockReset().mockImplementation(async () => ({
-    clientSecret: "ek_synthetic",
+    // Synthetic mock credential, never issued by a provider.
+    clientSecret: "ek_synthetic", // pragma: allowlist secret
     expiresAt: Date.now() / 1000 + 60,
     model: "gpt-realtime-translate",
     targetLanguage: "en",
-    pilotMaxSeconds: 120,
+    pilotMaxSeconds: TRANSLATION_MAX_SECONDS,
   }));
   track = { stop: vi.fn(), onended: null };
   media = vi.fn().mockResolvedValue({
@@ -309,11 +315,11 @@ describe("OpenAI trial panel", () => {
     expect(track.stop).not.toHaveBeenCalled();
     await act(async () =>
       resolve({
-        clientSecret: "ek_synthetic",
+        clientSecret: "ek_synthetic", // pragma: allowlist secret -- synthetic mock, never provider-issued
         expiresAt: Date.now() / 1000 + 60,
         model: "gpt-realtime-translate",
         targetLanguage: "en",
-        pilotMaxSeconds: 120,
+        pilotMaxSeconds: TRANSLATION_MAX_SECONDS,
       })
     );
     await waitFor(() =>
@@ -323,9 +329,11 @@ describe("OpenAI trial panel", () => {
     expect(mocks.mutateAsync).toHaveBeenCalledTimes(1);
     expect(track.stop).not.toHaveBeenCalled();
   });
-  it("still enforces the two-minute cap when hidden without automatic restart", async () => {
+  it("shows worship limits, continues past two minutes hidden, and enforces sixty minutes without restart", async () => {
     vi.useFakeTimers();
     render(React.createElement(OpenAiTranslationTrial));
+    expect(screen.getByText(/session runs for up to 60 minutes/)).toBeTruthy();
+    expect(screen.getByText(/Website start limit: 20 requests/)).toBeTruthy();
     await act(async () => {
       fireEvent.click(screen.getByRole("checkbox"));
       fireEvent.click(
@@ -340,7 +348,17 @@ describe("OpenAI trial panel", () => {
     fireEvent(document, new Event("visibilitychange"));
     expect(track.stop).not.toHaveBeenCalled();
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(120_000);
+      await vi.advanceTimersByTimeAsync(121_000);
+    });
+    expect(screen.getByRole("status").textContent).toContain("live");
+    expect(
+      screen.getByLabelText("Translation trial timer").textContent
+    ).toContain("2:01 / 60:00");
+    expect(track.stop).not.toHaveBeenCalled();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(
+        TRANSLATION_MAX_SECONDS * 1000 - 121_000
+      );
     });
     expect(screen.getByRole("status").textContent).toContain("stopped");
     expect(track.stop).toHaveBeenCalledTimes(1);
