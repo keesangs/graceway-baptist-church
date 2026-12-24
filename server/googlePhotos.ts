@@ -17,6 +17,7 @@ const GOOGLE_PICKER_BASE_URL = "https://photospicker.googleapis.com/v1";
 const OAUTH_STATE_TTL_MILLISECONDS = 10 * 60 * 1000;
 const MAX_IMPORTED_PHOTOS = 100;
 const MAX_IMPORTED_FILE_SIZE = 20 * 1024 * 1024;
+const GOOGLE_PHOTOS_REQUEST_TIMEOUT_MILLISECONDS = 20_000;
 const supportedMimeTypes = new Set(["image/jpeg", "image/png", "image/webp", "image/avif", "image/gif"]);
 type SupportedGooglePhotosMimeType = "image/jpeg" | "image/png" | "image/webp" | "image/avif" | "image/gif";
 
@@ -47,11 +48,57 @@ export function getGooglePhotosFilename(itemId: string, filename?: string | null
   return `google-photo-${itemId}.${extension === "jpeg" ? "jpg" : extension}`;
 }
 
-type GoogleTokenResponse = { access_token?: string; refresh_token?: string; scope?: string; error?: string; error_description?: string };
+type GoogleTokenResponse = { access_token?: string; refresh_token?: string; scope?: string };
 type PickedMediaItem = { id: string; type: "PHOTO" | "VIDEO" | string; mediaFile?: { baseUrl?: string; mimeType?: string; filename?: string } };
 
-function requiredGooglePhotosConfig() {
-  if (!ENV.googlePhotosClientId || !ENV.googlePhotosClientSecret) throw new Error("Google Photos OAuth is not configured");
+type GooglePhotosPhase = "token_refresh" | "token_exchange" | "picker";
+const safeProviderCodes = new Set([
+  "invalid_grant", "invalid_client", "unauthorized_client", "invalid_request", "invalid_scope", "unsupported_grant_type",
+  "access_denied", "temporarily_unavailable", "server_error",
+  "INVALID_ARGUMENT", "UNAUTHENTICATED", "PERMISSION_DENIED", "NOT_FOUND", "RESOURCE_EXHAUSTED",
+  "FAILED_PRECONDITION", "UNAVAILABLE", "INTERNAL", "DEADLINE_EXCEEDED",
+]);
+const reconnectMessage = "Google Photos 연결이 만료되었거나 취소되었습니다. 다시 연결해 주세요.";
+const configurationMessage = "Google Photos OAuth 설정을 확인해 주세요. 관리자에게 문의해 주세요.";
+
+export function getGooglePhotosSafeProviderCode(value: unknown): string | undefined {
+  return typeof value === "string" && safeProviderCodes.has(value) ? value : undefined;
+}
+
+/** Only static guidance and allowlisted metadata may reach tRPC messages or callback logs. */
+export class GooglePhotosError extends Error {
+  readonly providerCode?: string;
+
+  constructor(message: string, readonly phase: GooglePhotosPhase, readonly httpStatus?: number, providerCode?: string) {
+    const safeCode = getGooglePhotosSafeProviderCode(providerCode);
+    const details = [phase, httpStatus ? `HTTP ${httpStatus}` : null, safeCode].filter(Boolean).join(" / ");
+    super(`${message} (${details})`);
+    this.name = "GooglePhotosError";
+    this.providerCode = safeCode;
+  }
+}
+
+function providerFailure(phase: GooglePhotosPhase, httpStatus: number, payload: Record<string, unknown> | null) {
+  const providerError = payload?.error;
+  const code = getGooglePhotosSafeProviderCode(typeof providerError === "string" ? providerError :
+    providerError && typeof providerError === "object" ? (providerError as { status?: unknown }).status : undefined);
+  let message = phase === "picker" ? "Google Photos 사진 선택 요청에 실패했습니다. 잠시 후 다시 시도해 주세요." :
+    "Google Photos 인증 요청에 실패했습니다. 다시 연결해 주세요.";
+  if (code === "invalid_client" || code === "unauthorized_client") message = configurationMessage;
+  else if (phase === "token_refresh" && code === "invalid_grant") message = reconnectMessage;
+  else if (httpStatus === 429 || httpStatus >= 500 || code === "temporarily_unavailable" || code === "server_error") {
+    message = "Google Photos 서비스가 일시적으로 응답하지 않습니다. 잠시 후 다시 시도해 주세요.";
+  } else if (phase === "picker") {
+    if (httpStatus === 400) message = "Google Photos 사진 선택 요청을 처리할 수 없습니다. 새 사진 선택을 시작해 주세요.";
+    else if (httpStatus === 401) message = "Google Photos 사진 선택 권한이 거부되었습니다. 다시 연결해 주세요.";
+    else if (httpStatus === 403) message = "Google Photos 사진 선택 권한 또는 API 설정을 확인해 주세요. 관리자에게 문의해 주세요.";
+    else if (httpStatus === 404) message = "Google Photos 사진 선택 세션을 찾을 수 없습니다. 새 사진 선택을 시작해 주세요.";
+  }
+  return new GooglePhotosError(message, phase, httpStatus, code);
+}
+
+function requiredGooglePhotosConfig(phase: GooglePhotosPhase = "token_exchange") {
+  if (!ENV.googlePhotosClientId || !ENV.googlePhotosClientSecret) throw new GooglePhotosError(configurationMessage, phase);
   return { clientId: ENV.googlePhotosClientId, clientSecret: ENV.googlePhotosClientSecret };
 }
 
@@ -95,45 +142,79 @@ export async function beginGooglePhotosAuthorization(userId: number) {
   return { authorizationUrl: url.toString(), expiresAt: new Date(Date.now() + OAUTH_STATE_TTL_MILLISECONDS) };
 }
 
-async function requestToken(body: URLSearchParams) {
-  const response = await fetch(GOOGLE_OAUTH_TOKEN_URL, { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body });
-  const payload = await response.json() as GoogleTokenResponse;
-  if (!response.ok || !payload.access_token) throw new Error(payload.error_description || payload.error || "Google Photos authorization failed");
-  return payload;
+async function googlePhotosFetchJson(url: string, phase: GooglePhotosPhase, init?: RequestInit) {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let httpStatus: number | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      reject(new GooglePhotosError("Google Photos 요청 시간이 초과되었습니다. 잠시 후 다시 시도해 주세요.", phase, httpStatus));
+    }, GOOGLE_PHOTOS_REQUEST_TIMEOUT_MILLISECONDS);
+  });
+  try {
+    return await Promise.race([deadline, (async () => {
+      const response = await fetch(url, { ...init, signal: controller.signal });
+      httpStatus = response.status;
+      const parsed: unknown = await response.json().catch(() => null);
+      const payload = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : null;
+      if (!response.ok) throw providerFailure(phase, response.status, payload);
+      if (!payload) throw new GooglePhotosError("Google Photos 응답을 확인할 수 없습니다. 잠시 후 다시 시도해 주세요.", phase, response.status);
+      return { payload, httpStatus: response.status };
+    })()]);
+  } catch (error) {
+    if (error instanceof GooglePhotosError) throw error;
+    throw new GooglePhotosError("Google Photos에 연결할 수 없습니다. 네트워크를 확인한 후 다시 시도해 주세요.", phase);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function requestToken(body: URLSearchParams, phase: "token_refresh" | "token_exchange") {
+  const { payload, httpStatus } = await googlePhotosFetchJson(GOOGLE_OAUTH_TOKEN_URL, phase,
+    { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body });
+  if (typeof payload.access_token !== "string" || !payload.access_token) {
+    throw new GooglePhotosError("Google Photos 인증 응답을 확인할 수 없습니다. 다시 연결해 주세요.", phase, httpStatus);
+  }
+  return payload as GoogleTokenResponse;
 }
 
 export async function completeGooglePhotosAuthorization(code: string, state: string, userId: number) {
   const csrfState = await consumeGooglePhotosOAuthState(state);
-  if (!csrfState || csrfState.userId !== userId) throw new Error("Google Photos authorization request expired or is invalid");
+  if (!csrfState || csrfState.userId !== userId) throw new GooglePhotosError("Google Photos 연결 요청이 만료되었거나 유효하지 않습니다. 다시 연결해 주세요.", "token_exchange");
   const { clientId, clientSecret } = requiredGooglePhotosConfig();
   const token = await requestToken(new URLSearchParams({
     code, client_id: clientId, client_secret: clientSecret, redirect_uri: getGooglePhotosRedirectUri(), grant_type: "authorization_code",
-  }));
-  if (!token.refresh_token) throw new Error("Google did not return an offline access token. Please reconnect Google Photos.");
+  }), "token_exchange");
+  if (typeof token.refresh_token !== "string" || !token.refresh_token) throw new GooglePhotosError("Google Photos 오프라인 연결 권한을 받지 못했습니다. 다시 연결해 주세요.", "token_exchange");
   return saveGooglePhotosConnection({
     userId,
     googleAccountEmail: null,
     encryptedRefreshToken: encryptGooglePhotosRefreshToken(token.refresh_token),
-    scope: token.scope ?? GOOGLE_PHOTOS_PICKER_SCOPE,
+    scope: typeof token.scope === "string" ? token.scope : GOOGLE_PHOTOS_PICKER_SCOPE,
   });
 }
 
 async function getGooglePhotosAccessToken(userId: number) {
   const connection = await getGooglePhotosConnectionForUser(userId);
-  if (!connection) throw new Error("Connect Google Photos before importing images");
-  const { clientId, clientSecret } = requiredGooglePhotosConfig();
-  const refreshToken = decryptGooglePhotosRefreshToken(connection.encryptedRefreshToken);
+  if (!connection) throw new GooglePhotosError("먼저 Google Photos를 연결해 주세요.", "token_refresh");
+  const { clientId, clientSecret } = requiredGooglePhotosConfig("token_refresh");
+  let refreshToken: string;
+  try {
+    refreshToken = decryptGooglePhotosRefreshToken(connection.encryptedRefreshToken);
+  } catch {
+    throw new GooglePhotosError(reconnectMessage, "token_refresh");
+  }
   const token = await requestToken(new URLSearchParams({
     client_id: clientId, client_secret: clientSecret, refresh_token: refreshToken, grant_type: "refresh_token",
-  }));
+  }), "token_refresh");
   return token.access_token!;
 }
 
 async function pickerFetch<T>(url: string, accessToken: string, init?: RequestInit) {
-  const response = await fetch(url, { ...init, headers: { Authorization: `Bearer ${accessToken}`, ...(init?.headers ?? {}) } });
-  const payload = await response.json().catch(() => ({})) as T & { error?: { message?: string } };
-  if (!response.ok) throw new Error(payload.error?.message ?? "Google Photos Picker request failed");
-  return payload;
+  const { payload } = await googlePhotosFetchJson(url, "picker",
+    { ...init, headers: { Authorization: `Bearer ${accessToken}`, ...(init?.headers ?? {}) } });
+  return payload as T;
 }
 
 export async function createGooglePhotosPickerSession(userId: number) {
@@ -143,7 +224,7 @@ export async function createGooglePhotosPickerSession(userId: number) {
     accessToken,
     { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" },
   );
-  if (!session.id || !session.pickerUri) throw new Error("Google Photos Picker session could not be created");
+  if (!session.id || !session.pickerUri) throw new GooglePhotosError("Google Photos 사진 선택 세션을 만들 수 없습니다. 새 사진 선택을 시작해 주세요.", "picker");
   return { sessionId: session.id, pickerUri: session.pickerUri, pollingConfig: session.pollingConfig ?? null };
 }
 
@@ -158,7 +239,7 @@ export async function getGooglePhotosPickerSession(userId: number, sessionId: st
 export async function importGooglePhotosSelection(userId: number, albumId: number, sessionId: string) {
   const accessToken = await getGooglePhotosAccessToken(userId);
   const session = await pickerFetch<{ mediaItemsSet?: boolean }>(`${GOOGLE_PICKER_BASE_URL}/sessions/${encodeURIComponent(sessionId)}`, accessToken);
-  if (!session.mediaItemsSet) throw new Error("Choose photos in Google Photos and select Done before importing");
+  if (session.mediaItemsSet !== true) throw new GooglePhotosError("Google Photos에서 사진을 선택하고 완료를 누른 후 가져와 주세요.", "picker");
 
   const pickedItems: PickedMediaItem[] = [];
   let pageToken: string | undefined;

@@ -6,6 +6,10 @@ Preserve the existing React/Express/tRPC/Drizzle application, website branding, 
 
 Keep private meditation notes private and Today's Prayer between Scripture and Meditation Sharing. Preserve YouTube archives/metadata and newsletter scheduling, confirmation/unsubscribe/bounce and delivery idempotency. Feature testing must not mutate shared production content or send subscriber email.
 
+## Gallery and Google Photos
+
+Keep administrator-selected Google Photos imports as drafts, with explicit separate publication and no whole-library or automatic album synchronization. A saved Google connection is not proof that its authorization is still valid. If Google rejects a refresh token, explain that the connection has expired or been revoked and offer an explicit reconnect without deleting the existing connection first. Distinguish configuration, provider, temporary network and selection-status failures using safe messages; never expose raw provider payloads, tokens or account metadata. Failed selection/session/import requests must end their busy state and show the current error rather than stale instructions. Diagnosis and regression tests must not import, publish or delete real photos, change Google account settings, or interrupt active Discord speech.
+
 ## Existing Discord speech workflow
 
 Keep DeepInfra Inworld, saved Dennis/rate/temperature preferences and routing unchanged. The saved operator settings override application defaults. Preserve buffered 20ms Opus, 6/12ms fades, 60ms encoder tail and single-bot lifecycle. Prepared transcript playback remains one complete paragraph per explicit operator click, with no automatic next paragraph. Live Discord text sentence splitting is a separate path.

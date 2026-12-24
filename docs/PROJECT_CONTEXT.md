@@ -76,6 +76,12 @@ The user also requested a calm California male default. Fresh official translati
 
 Pre-edit operational read at19:08:45UTC showed the existing botConnected/Ready, queue0/no current text, and an owned **streaming** relay. No bot control or speech was performed. Do not publish/replace an actively used runtime; local implementation/testing and release receipts are separate. The new feature checklist and subsequent validation/actual release status are in todo.md.
 
+## Google Photos gallery authorization recovery — December 23, 2026
+
+Gallery administration reopens at `/admin?tab=gallery`. The operator reported Bad Request when selecting Google Photos import. The authenticated production createPickerSession request failed before a Picker session existed; a read-only refresh check of that same administrator's saved connection confirmed Google HTTP400/invalid_grant and no access token. This is rejected refresh authorization, not a photo-download or album-creation failure. The exact reason for invalidation is not established; external Testing-mode seven-day expiry is a documented possibility, not a verified Cloud project setting.
+
+Offer explicit Google Photos reconnect through the existing consent flow, without first deleting/revoking the saved connection. Keep safe phase/status/allowlisted-code errors, visible latest failure, cleared busy state and selection-status error gating. A saved connection does not prove current authorization. Preserve per-admin encrypted refresh tokens, one-time OAuth state, selected-only draft import and separate photo/album publication. Do not change supported UUIDv4 requestId or /autoclose speculatively. Diagnosis did not select/download/import/publish/delete photos, change credentials/Google account settings or send Discord speech. Tests and release outcomes are in todo.md; actual reauthorization and real photo import remain operator acceptance. See [Google Photos recovery notes](google-photos-picker-403-notes.md).
+
 ## 최근 변경과 확정 기준
 
 | 변경 | 마지막 코드 기준 | 유지할 동작 |

@@ -6,6 +6,10 @@ React 19, TypeScript, Vite, Tailwind 4 and Wouter frontend; Express and tRPC bac
 
 Cookie authentication and server adminProcedure enforce staff authorization. The managed DB is shared with production. Discord operates as one Reserved-hosting instance; developer autostart is disabled.
 
+## Gallery Google Photos authorization
+
+The existing server/googlePhotos.ts owns per-admin encrypted refresh tokens, one-time OAuth state and selected-only draft imports. Token refresh and Picker API failures use bounded requests and safe phase/provider-code classification; invalid_grant requires explicit reauthorization, not automatic retry or connection deletion. server/googlePhotosRoutes.ts keeps raw upstream messages out of callback redirects and logs. Existing administrator tRPC procedures and database schema remain unchanged. AdminGalleryPanel uses the existing connection query as saved-connection metadata, offers explicit reconnect and makes the latest selection/status/import failure visible while clearing busy state. Tests isolate Google HTTP, database and storage; production diagnosis uses only the current administrator connection and does not fetch photo bytes or alter content. No Discord/runtime, hosting, credentials or account-policy change is part of this fix.
+
 ## OpenAI live browser interpretation
 
 - server/openaiTranslation.ts owns fixed model/English target, credential-presence status, OpenAI short-lived client-secret creation, bounded per-admin in-memory throttle and safe response validation/errors.
