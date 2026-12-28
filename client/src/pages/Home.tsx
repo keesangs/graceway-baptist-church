@@ -16,6 +16,7 @@ import { useLang } from "@/contexts/LanguageContext";
 import { trpc } from "@/lib/trpc";
 import { brandVisualAssets } from "@/lib/brandVisualAssets";
 import { getCanonicalSermonCards, getSermonMetadataLines } from "@/lib/sermonDisplay";
+import { mountChristmasTrim } from "@/lib/christmasTrim";
 
 const HERO_BG = brandVisualAssets.homeHero;
 const HERO_VIDEO = "/manus-storage/hero_river_web_95c0082f.mp4";
@@ -240,6 +241,10 @@ export default function Home() {
   const { lang, t } = useLang();
   const ko = lang === "ko";
   const [heroVisible, setHeroVisible] = useState(false);
+  const heroRef = useRef<HTMLElement>(null);
+
+  // Christmas trim — mounted once inside the home hero only; removed on unmount/route leave or cutoff.
+  useEffect(() => mountChristmasTrim(heroRef.current), []);
 
   // Newsletter signup persists first, then asks the recipient to confirm a one-time email link.
   const [email, setEmail] = useState("");
@@ -295,6 +300,7 @@ export default function Home() {
 
       {/* ── HERO ── */}
       <section
+        ref={heroRef}
         className="relative min-h-screen flex items-center overflow-hidden"
         style={{ clipPath: "polygon(0 0, 100% 0, 100% 92%, 0 100%)" }}
       >
