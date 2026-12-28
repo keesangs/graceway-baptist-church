@@ -200,3 +200,93 @@
     }
   }
 }
+
+/* Hero winter decoration — behind the copy, never a pointer target. */
+.hero-snowfall {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  overflow: hidden;
+  pointer-events: none;
+  user-select: none;
+}
+
+.hero-snowfall__particle {
+  position: absolute;
+  top: -36px;
+  height: calc(100% + 72px);
+  opacity: 0;
+  animation: hero-snowfall-fall var(--snow-duration) linear var(--snow-delay) infinite;
+}
+
+.hero-snowfall__crystal {
+  display: block;
+  filter: drop-shadow(0 0 2px rgb(197 232 250 / 28%));
+  animation: hero-snowfall-turn var(--snow-duration) linear var(--snow-delay) infinite;
+}
+
+@keyframes hero-snowfall-fall {
+  0% { transform: translate3d(0, 0, 0); opacity: 0; }
+  12% { opacity: var(--snow-opacity); }
+  50% { transform: translate3d(var(--snow-drift), 50%, 0); }
+  88% { opacity: var(--snow-opacity); }
+  100% { transform: translate3d(0, 100%, 0); opacity: 0; }
+}
+
+@keyframes hero-snowfall-turn {
+  from { transform: rotate(var(--snow-rotation)); }
+  to { transform: rotate(calc(var(--snow-rotation) + var(--snow-turn))); }
+}
+
+.hero-snowfall__toggle {
+  position: absolute;
+  z-index: 11;
+  right: 1rem;
+  bottom: max(7rem, 10%);
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0.5rem 0.75rem;
+  border: 1px solid rgb(197 232 250 / 35%);
+  border-radius: 0.375rem;
+  background: rgb(11 44 67 / 88%);
+  color: #e4f3fb;
+  font-size: 0.75rem;
+  line-height: 1.4;
+  touch-action: manipulation;
+}
+
+.hero-snowfall__toggle:hover {
+  background: #163b59;
+  border-color: #c5e8fa;
+}
+
+.hero-snowfall__toggle:focus-visible {
+  outline: 2px solid #e4f3fb;
+  outline-offset: 3px;
+  box-shadow: 0 0 0 5px #163b59;
+}
+
+@media (max-width: 639px) {
+  .hero-snowfall__particle:nth-child(n + 15) {
+    display: none;
+    animation: none;
+  }
+  .hero-snowfall__particle:nth-child(n + 15) .hero-snowfall__crystal {
+    animation: none;
+  }
+  /* In the existing bottom padding, below the CTAs but above the angled edge. */
+  .hero-snowfall__toggle {
+    bottom: max(5rem, 10%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hero-snowfall,
+  .hero-snowfall__toggle {
+    display: none;
+  }
+  .hero-snowfall__particle,
+  .hero-snowfall__crystal {
+    animation: none;
+  }
+}

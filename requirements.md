@@ -6,6 +6,10 @@ Preserve the existing React/Express/tRPC/Drizzle application, website branding, 
 
 Keep private meditation notes private and Today's Prayer between Scripture and Meditation Sharing. Preserve YouTube archives/metadata and newsletter scheduling, confirmation/unsubscribe/bounce and delivery idempotency. Feature testing must not mutate shared production content or send subscriber email.
 
+## Winter homepage Hero decoration
+
+Dress the existing homepage Hero for the New Year with gently falling, recognizable snow crystals in white and ice blue. Preserve its river video, Graceway branding, bilingual copy, navigation and working visit/sermon links. Keep the effect confined to the Hero, behind readable content, with no pointer interception or layout shift. Use lighter density on mobile, honor reduced-motion preferences and offer a small bilingual control to stop/restart the decoration. Retain the existing warm-gold Christmas trim and its January4,2027 Pacific cutoff; do not extend or replace that separately managed decoration. No new backend, external service, generated media, account setting or production data change is required.
+
 ## Gallery and Google Photos
 
 Keep administrator-selected Google Photos imports as drafts, with explicit separate publication and no whole-library or automatic album synchronization. A saved Google connection is not proof that its authorization is still valid. If Google rejects a refresh token, explain that the connection has expired or been revoked and offer an explicit reconnect without deleting the existing connection first. Distinguish configuration, provider, temporary network and selection-status failures using safe messages; never expose raw provider payloads, tokens or account metadata. Failed selection/session/import requests must end their busy state and show the current error rather than stale instructions. Diagnosis and regression tests must not import, publish or delete real photos, change Google account settings, or interrupt active Discord speech.

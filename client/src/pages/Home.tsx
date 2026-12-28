@@ -17,6 +17,7 @@ import { trpc } from "@/lib/trpc";
 import { brandVisualAssets } from "@/lib/brandVisualAssets";
 import { getCanonicalSermonCards, getSermonMetadataLines } from "@/lib/sermonDisplay";
 import { mountChristmasTrim } from "@/lib/christmasTrim";
+import HeroSnowfall from "@/components/HeroSnowfall";
 
 const HERO_BG = brandVisualAssets.homeHero;
 const HERO_VIDEO = "/manus-storage/hero_river_web_95c0082f.mp4";
@@ -358,6 +359,8 @@ export default function Home() {
             }}
           />
         </div>
+
+        <HeroSnowfall lang={lang} />
 
         <div className="relative z-10 container pt-24 pb-32">
           <div className="max-w-2xl">
